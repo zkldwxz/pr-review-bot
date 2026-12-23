@@ -1,5 +1,7 @@
 .env
 data/
+*.pem
+compose.override.yaml
 __pycache__/
 *.pyc
 .DS_Store
