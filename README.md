@@ -47,6 +47,16 @@ GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem
 GITHUB_OWNER=your-github-username
 ```
 
+### 可选：切换 `fx` Agent Loop 深度审查内核
+
+默认 `REVIEW_ENGINE=llm` 使用零依赖 `FROM scratch` 两步流水线（内存 ~7MB、无需 clone 源码）。如需对跨文件调用链做深度验证，可切换为 `REVIEW_ENGINE=fx`（使用 [vercel-labs/fx](https://github.com/vercel-labs/fx) 只读浅克隆审查，仍由 Go 外壳负责 GitHub App 鉴权、轮询去重与 Devin 风行内评论）：
+
+1. 下载静态版 `fx` 到仓库根目录（与 `Dockerfile.fx` 同级）。
+2. 构建镜像：`docker build -f Dockerfile.fx -t pr-review-bot:fx .`
+3. 在 `.env` 设置 `REVIEW_ENGINE=fx`（可选 `FX_TIMEOUT_SECONDS=480`、`FX_MIN_DIFF_CHARS=0`），并将容器 `mem_limit` 调至 `512m`、`tmpfs` 调至 `/tmp:size=512m,nosuid`（不要加 `noexec`）。
+
+安全边界：Go 父进程使用单次 `GIT_CONFIG_*` 请求头浅克隆后立即移除 remote 并设为只读；`fx` 子进程使用白名单环境变量，完全隔离 GitHub 令牌与 App 私钥。
+
 ## 常用参数
 
 - `--once`：仅执行一轮轮询后退出
@@ -58,6 +68,11 @@ GITHUB_OWNER=your-github-username
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `REVIEW_ENGINE` | `llm` | 审查内核：`llm`（两步流水线）或 `fx`（Agent Loop，需 `Dockerfile.fx`） |
+| `FX_BINARY` | `fx` | `fx` 可执行文件路径 |
+| `FX_TIMEOUT_SECONDS` | `480` | 单次 `fx` 审查超时（秒，最小 60） |
+| `FX_MIN_DIFF_CHARS` | `0` | `fx` 模式下低于该字符数的小 PR 走快通道 `llm`（0 = 全走 `fx`） |
+| `GITHUB_CLONE_BASE` | `https://github.com` | 浅克隆仓库基地址 |
 | `GITHUB_APP_ID` | 空 | GitHub App ID（与私钥同时配置时启用 App 模式） |
 | `GITHUB_APP_INSTALLATION_ID` | 空 | 可选：安装 ID；留空时按 `GITHUB_OWNER` 自动匹配 |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | 空 | GitHub App `.pem` 私钥文件路径（支持 PKCS#1 / PKCS#8 RSA） |

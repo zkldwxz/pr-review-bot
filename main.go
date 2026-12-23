@@ -90,6 +90,7 @@ type Config struct {
 	GitHubAppPrivateKey     *rsa.PrivateKey
 	GitHubOwner             string
 	GitHubAPIBase           string
+	GitHubCloneBase         string
 	AllowedRepos            map[string]bool
 	IgnoreRepos             map[string]bool
 	AllowForks              bool
@@ -99,6 +100,10 @@ type Config struct {
 	MaxReviewsPerPoll       int
 	StatePath               string
 
+	ReviewEngine      string // "llm" | "fx"
+	FXBinary          string
+	FXTimeout         time.Duration
+	FXMinDiffChars    int
 	LLMAPIBase        string
 	LLMAPIKey         string
 	LLMModelFast      string
@@ -215,6 +220,7 @@ func loadConfig() (Config, error) {
 		GitHubAppInstallationID: strings.TrimSpace(os.Getenv("GITHUB_APP_INSTALLATION_ID")),
 		GitHubOwner:             strings.TrimSpace(os.Getenv("GITHUB_OWNER")),
 		GitHubAPIBase:           strings.TrimRight(envOr("GITHUB_API_BASE", "https://api.github.com"), "/"),
+		GitHubCloneBase:         strings.TrimRight(envOr("GITHUB_CLONE_BASE", "https://github.com"), "/"),
 		AllowedRepos:            parseSet(os.Getenv("ALLOWED_REPOS")),
 		IgnoreRepos:             parseSet(os.Getenv("IGNORE_REPOS")),
 		AllowForks:              parseBool(os.Getenv("ALLOW_FORK_PRS"), false),
@@ -224,6 +230,10 @@ func loadConfig() (Config, error) {
 		MaxReviewsPerPoll:       parseIntEnv("MAX_REVIEWS_PER_POLL", 5, 1),
 		StatePath:               envOr("STATE_PATH", "/data/state.json"),
 
+		ReviewEngine:     strings.ToLower(envOr("REVIEW_ENGINE", "llm")),
+		FXBinary:         envOr("FX_BINARY", "fx"),
+		FXTimeout:        time.Duration(parseIntEnv("FX_TIMEOUT_SECONDS", 480, 60)) * time.Second,
+		FXMinDiffChars:   parseIntEnv("FX_MIN_DIFF_CHARS", 0, 0),
 		LLMAPIBase:       strings.TrimRight(strings.TrimSpace(os.Getenv("REVIEW_API_BASE")), "/"),
 		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
 		LLMModelFast:     envOr("REVIEW_MODEL", "gpt-4o-mini"),
@@ -306,6 +316,9 @@ func loadConfig() (Config, error) {
 	}
 	if !strings.HasPrefix(cfg.LLMAPIBase, "https://") && !strings.HasPrefix(cfg.LLMAPIBase, "http://") {
 		return Config{}, errors.New("REVIEW_API_BASE 必须以 http:// 或 https:// 开头")
+	}
+	if cfg.ReviewEngine != "llm" && cfg.ReviewEngine != "fx" {
+		return Config{}, fmt.Errorf("不支持的 REVIEW_ENGINE: %q（仅支持 llm 或 fx）", cfg.ReviewEngine)
 	}
 	return cfg, nil
 }
@@ -459,6 +472,7 @@ type ghBackend interface {
 	getRepoRules(ctx context.Context, repo, ref string) (string, []string)
 	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
 	createPRReview(ctx context.Context, repo string, number int, req pullReviewRequest) (string, error)
+	authToken(ctx context.Context) (string, error)
 }
 
 // githubAppAuth 使用纯标准库生成 RS256 JWT 并缓存/自动刷新 Installation Token。
@@ -605,14 +619,17 @@ func newGitHubClient(cfg Config) *githubClient {
 	}
 }
 
-func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
-	tok := g.token
+func (g *githubClient) authToken(ctx context.Context) (string, error) {
 	if g.appAuth != nil {
-		var err error
-		tok, err = g.appAuth.token(ctx, g)
-		if err != nil {
-			return nil, err
-		}
+		return g.appAuth.token(ctx, g)
+	}
+	return g.token, nil
+}
+
+func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
+	tok, err := g.authToken(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return g.doWithToken(ctx, method, relPath, accept, tok, payload)
 }
@@ -976,61 +993,84 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	}
 
 	model := selectModel(cfg, len(filtered), modelOverride)
-	body := pr.Body
-	if len(body) > 2000 {
-		body = body[:2000]
-	}
-	parts := []string{
-		fmt.Sprintf("仓库：%s#%d", repo, pr.Number),
-		fmt.Sprintf("PR 标题：%s", pr.Title),
-	}
-	if strings.TrimSpace(body) != "" {
-		parts = append(parts, "PR 描述：\n"+body)
-	} else {
-		parts = append(parts, "PR 描述：（无）")
-	}
-	if repoRules != "" {
-		parts = append(parts, "【仓库审查规则（来自 base 分支，必须遵守）】\n"+repoRules)
-	}
-	parts = append(parts, fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")))
-	if len(skippedFiles) > 0 {
-		parts = append(parts, fmt.Sprintf("已忽略锁文件/生成物（%d）：%s", len(skippedFiles), strings.Join(limitList(skippedFiles, 20), ", ")))
-	}
-	if truncated {
-		parts = append(parts, fmt.Sprintf("注意：diff 超过 %d 字符已截断，请仅基于可见部分给出结论。", cfg.LLMMaxDiffChars))
-	}
-	parts = append(parts, "```diff\n"+ann.Text+"\n```")
-	prompt := strings.Join(parts, "\n\n")
-
-	usedModel, findings, err := runPass1(ctx, cfg, repo, pr.Number, model, prompt, llm)
-	if err != nil {
-		return "", err
-	}
-	rawCount := len(findings)
+	var usedModel string
+	var findings []reviewFinding
+	var rawCount int
 	verifyModel := ""
-	if len(findings) > 0 && cfg.ReviewVerifyPass {
-		verifyModel = cfg.LLMModelVerify
-		if verifyModel == "" {
-			verifyModel = usedModel
-		}
-		vPrompt, err := buildVerifyPrompt(prompt, findings)
+	displayModel := model
+
+	if cfg.ReviewEngine == "fx" && len(filtered) >= cfg.FXMinDiffChars {
+		tok, err := gh.authToken(ctx)
 		if err != nil {
-			logLine("%s#%d 构造复核 prompt 失败，保留初审结果: %v", repo, pr.Number, err)
-			verifyModel = ""
-		} else if vRaw, err := llm(ctx, cfg, verifyModel, verifierSystemPrompt, vPrompt); err != nil {
-			logLine("%s#%d 二次复核(%s)失败，保留初审结果: %v", repo, pr.Number, verifyModel, err)
-			verifyModel = ""
-		} else if verified, err := parseVerifyJSON(vRaw, findings); err != nil {
-			logLine("%s#%d 二次复核 JSON 解析失败，保留初审结果: %v", repo, pr.Number, err)
-			verifyModel = ""
+			return "", err
+		}
+		fxFindings, meta, err := runFXReview(ctx, cfg, tok, repo, pr, model, ann, keptFiles, skippedFiles, truncated, repoRules)
+		if err != nil {
+			return "", err
+		}
+		usedModel = model
+		findings = fxFindings
+		rawCount = len(findings)
+		displayModel = fmt.Sprintf("%s · fx(%d步/%ds)", usedModel, meta.Steps, meta.WallSeconds)
+		logLine("%s#%d@%s fx 审查统计：model=%s steps=%d tools=%d in=%d(cache=%d) out=%d wall=%ds findings=%d",
+			repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, meta.Steps, meta.ToolCalls, meta.InputTokens, meta.CacheReadTokens, meta.OutputTokens, meta.WallSeconds, len(findings))
+	} else {
+		body := pr.Body
+		if len(body) > 2000 {
+			body = body[:2000]
+		}
+		parts := []string{
+			fmt.Sprintf("仓库：%s#%d", repo, pr.Number),
+			fmt.Sprintf("PR 标题：%s", pr.Title),
+		}
+		if strings.TrimSpace(body) != "" {
+			parts = append(parts, "PR 描述：\n"+body)
 		} else {
-			findings = verified
+			parts = append(parts, "PR 描述：（无）")
+		}
+		if repoRules != "" {
+			parts = append(parts, "【仓库审查规则（来自 base 分支，必须遵守）】\n"+repoRules)
+		}
+		parts = append(parts, fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")))
+		if len(skippedFiles) > 0 {
+			parts = append(parts, fmt.Sprintf("已忽略锁文件/生成物（%d）：%s", len(skippedFiles), strings.Join(limitList(skippedFiles, 20), ", ")))
+		}
+		if truncated {
+			parts = append(parts, fmt.Sprintf("注意：diff 超过 %d 字符已截断，请仅基于可见部分给出结论。", cfg.LLMMaxDiffChars))
+		}
+		parts = append(parts, "```diff\n"+ann.Text+"\n```")
+		prompt := strings.Join(parts, "\n\n")
+
+		usedModel, findings, err = runPass1(ctx, cfg, repo, pr.Number, model, prompt, llm)
+		if err != nil {
+			return "", err
+		}
+		displayModel = usedModel
+		rawCount = len(findings)
+		if len(findings) > 0 && cfg.ReviewVerifyPass {
+			verifyModel = cfg.LLMModelVerify
+			if verifyModel == "" {
+				verifyModel = usedModel
+			}
+			vPrompt, err := buildVerifyPrompt(prompt, findings)
+			if err != nil {
+				logLine("%s#%d 构造复核 prompt 失败，保留初审结果: %v", repo, pr.Number, err)
+				verifyModel = ""
+			} else if vRaw, err := llm(ctx, cfg, verifyModel, verifierSystemPrompt, vPrompt); err != nil {
+				logLine("%s#%d 二次复核(%s)失败，保留初审结果: %v", repo, pr.Number, verifyModel, err)
+				verifyModel = ""
+			} else if verified, err := parseVerifyJSON(vRaw, findings); err != nil {
+				logLine("%s#%d 二次复核 JSON 解析失败，保留初审结果: %v", repo, pr.Number, err)
+				verifyModel = ""
+			} else {
+				findings = verified
+			}
 		}
 	}
 	findings = sortAndCapFindings(findings, cfg.ReviewMaxFindings)
 
 	if len(findings) == 0 {
-		note := buildCleanCommentBody(usedModel, pr.Head.SHA, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars, loadedRules)
+		note := buildCleanCommentBody(displayModel, pr.Head.SHA, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars, loadedRules)
 		if dryRun {
 			fmt.Println(note)
 			return usedModel, nil
@@ -1039,11 +1079,11 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		if err != nil {
 			return "", err
 		}
-		logLine("%s#%d@%s 审查完成（%s, clean %d->0, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, rawCount, action)
+		logLine("%s#%d@%s 审查完成（%s, clean %d->0, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), displayModel, rawCount, action)
 		return usedModel, nil
 	}
 
-	req := buildReviewPayload(pr.Head.SHA, findings, ann.ValidRightLines, len(keptFiles), len(skippedFiles), rawCount, truncated, cfg.LLMMaxDiffChars, usedModel, verifyModel, loadedRules)
+	req := buildReviewPayload(pr.Head.SHA, findings, ann.ValidRightLines, len(keptFiles), len(skippedFiles), rawCount, truncated, cfg.LLMMaxDiffChars, displayModel, verifyModel, loadedRules)
 	if dryRun {
 		fmt.Println(formatDryRunReview(req))
 		return usedModel, nil
@@ -1052,7 +1092,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	if err != nil {
 		return "", err
 	}
-	logLine("%s#%d@%s 审查完成（%s, %d->%d, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, rawCount, len(findings), action)
+	logLine("%s#%d@%s 审查完成（%s, %d->%d, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), displayModel, rawCount, len(findings), action)
 	return usedModel, nil
 }
 
@@ -1190,8 +1230,8 @@ func main() {
 	if cfg.GitHubAppID != "" {
 		authMode = "app:" + cfg.GitHubAppID
 	}
-	logLine("启动 pr-review-bot (Go)：auth=%s owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
-		authMode, cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
+	logLine("启动 pr-review-bot (Go)：engine=%s auth=%s owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
+		cfg.ReviewEngine, authMode, cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
 
 	for {
 		count, err := pollOnce(ctx, cfg, gh, reviewed, firstBoot, callOpenAICompatible)

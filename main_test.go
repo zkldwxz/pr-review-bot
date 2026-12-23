@@ -81,6 +81,9 @@ func (f *fakeGitHub) createPRReview(_ context.Context, _ string, _ int, req pull
 	f.reviews = append(f.reviews, req)
 	return "review:1", nil
 }
+func (f *fakeGitHub) authToken(context.Context) (string, error) {
+	return "test-token", nil
+}
 
 func makePR(number int, sha, repo, headRepo string, draft bool) PR {
 	pr := PR{Number: number, State: "open", Draft: draft, Title: "Test PR", Body: "desc"}
