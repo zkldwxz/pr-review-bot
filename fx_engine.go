@@ -101,7 +101,7 @@ func parseFXEnvelope(stdout []byte) (string, fxMeta, error) {
 }
 
 // fxChildEnv 构造最小权限白名单环境变量，严格隔离 GitHub 令牌、私钥与宿主敏感 env。
-func fxChildEnv(fxHome, tmpDir, apiKey string) []string {
+func fxChildEnv(homeDir, fxHome, tmpDir, apiKey string) []string {
 	pathVal := os.Getenv("PATH")
 	if pathVal == "" {
 		pathVal = "/usr/local/bin:/usr/bin:/bin"
@@ -113,7 +113,8 @@ func fxChildEnv(fxHome, tmpDir, apiKey string) []string {
 	return []string{
 		"PATH=" + pathVal,
 		"SHELL=" + shellVal,
-		"HOME=" + fxHome,
+		// fx 强制要求 FX_HOME 与 HOME 不是同一目录。
+		"HOME=" + homeDir,
 		"TMPDIR=" + tmpDir,
 		"FX_HOME=" + fxHome,
 		"FX_LLM_API_KEY=" + apiKey,
@@ -286,13 +287,13 @@ func runFXReview(
 	}
 	defer unlockAndRemoveAll(workDir)
 
+	homeDir := filepath.Join(workDir, "home")
 	fxHome := filepath.Join(workDir, "fx-home")
 	tmpDir := filepath.Join(workDir, "tmp")
-	if err := os.MkdirAll(fxHome, 0o700); err != nil {
-		return nil, fxMeta{}, err
-	}
-	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-		return nil, fxMeta{}, err
+	for _, d := range []string{homeDir, fxHome, tmpDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fxMeta{}, err
+		}
 	}
 	settingsBytes, err := fxSettingsJSON(cfg, model)
 	if err != nil {
@@ -328,7 +329,7 @@ func runFXReview(
 		"--", prompt,
 	)
 	cmd.Dir = repoDir
-	cmd.Env = fxChildEnv(fxHome, tmpDir, cfg.LLMAPIKey)
+	cmd.Env = fxChildEnv(homeDir, fxHome, tmpDir, cfg.LLMAPIKey)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -343,7 +344,10 @@ func runFXReview(
 			errTail = errTail[len(errTail)-400:]
 		}
 		if runErr != nil {
-			return nil, meta, fmt.Errorf("fx 执行失败(%s): %w; %s", fxCtx.Err(), runErr, errTail)
+			if ctxErr := fxCtx.Err(); ctxErr != nil {
+				return nil, meta, fmt.Errorf("fx 执行超时/取消(%v): %w; %s", ctxErr, runErr, errTail)
+			}
+			return nil, meta, fmt.Errorf("fx 执行失败: %w; %s", runErr, errTail)
 		}
 		return nil, meta, fmt.Errorf("%w; stderr=%s", parseErr, errTail)
 	}

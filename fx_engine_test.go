@@ -65,7 +65,7 @@ func TestFXChildEnvStripsGitHubSecrets(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "ghp_should_not_leak")
 	t.Setenv("GITHUB_APP_PRIVATE_KEY", "pem_should_not_leak")
 	t.Setenv("GITHUB_APP_ID", "99999")
-	env := fxChildEnv("/tmp/h", "/tmp/t", "llm-key")
+	env := fxChildEnv("/tmp/home", "/tmp/fx-home", "/tmp/t", "llm-key")
 	joined := strings.Join(env, "\n")
 	for _, banned := range []string{"GITHUB_TOKEN", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_ID", "ghp_should_not_leak", "pem_should_not_leak"} {
 		if strings.Contains(joined, banned) {
