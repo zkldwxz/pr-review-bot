@@ -227,6 +227,7 @@ func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, t
 		"【严格约束】只做只读代码审查：禁止修改、创建或删除任何文件，禁止执行有副作用的命令。",
 		fmt.Sprintf("仓库：%s#%d\nPR 标题：%s\nPR 描述：\n%s", repo, pr.Number, pr.Title, body),
 		"当前工作目录是 PR head 只读源码树；请结合下方 diff（含 [L行号]）主动用 read_file / grep_files 沿调用链读取相关完整源文件验证假设（前后端状态流、并发/原子性、权限/安全边界、错误处理、资源与数据上限）。",
+		"【效率要求】在同一回合内尽可能并行批量调用多个 read_file / grep_files，避免每步只调用 1 个工具串行往返；聚焦直接受改动影响的调用链，尽量在 3–6 个回合内收敛输出最终 JSON，不做无边界全仓漫游。",
 		fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")),
 	)
 	if len(skippedFiles) > 0 {
@@ -260,7 +261,7 @@ func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, t
 【行号与输出格式】
 - path 使用仓库相对路径；line 与可选 start_line 严格取自 diff 文件中的 [L行号]（不要填 [DEL] 行号）。
 - suggestion 仅在改动 <=5 行、单文件自包含且直接完整修复问题时填写替换代码，否则留空。
-- 最终回复只输出合法 JSON 对象，不要附加任何说明文字或 Markdown 围栏：
+- 最终回复只输出标准 JSON 对象（严禁 JS // 注释、尾随逗号、额外说明文字或 Markdown 围栏）：
 {"findings":[{"severity":"bug","path":"a/b.go","start_line":10,"line":12,"title":"18字内直击问题","summary":"1-2句核心结论与影响","details":"根因与调用链分析（可空）","example":"具体触发场景（可空）","fix":"修复建议（可空）","rule_quote":"命中规则原文（可空）","suggestion":""}]}
 - 若未发现满足准入标准的问题，只输出：{"findings":[]}`)
 	return strings.Join(parts, "\n\n")
