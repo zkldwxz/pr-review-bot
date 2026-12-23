@@ -713,11 +713,46 @@ func (g *githubClient) getPR(ctx context.Context, repo string, number int) (PR, 
 }
 
 func (g *githubClient) getPRDiff(ctx context.Context, repo string, number int) (string, error) {
-	raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d", repo, number), "application/vnd.github.v3.diff", nil)
-	if err != nil {
-		return "", err
+	// GitHub App 仅授予 Pull requests 权限时，Accept: v3.diff 在私有仓会返回 403；
+	// 改用 /pulls/{number}/files 可在最小权限下获取逐文件 patch。
+	var out strings.Builder
+	for page := 1; page <= 10; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d/files?per_page=100&page=%d", repo, number, page), "application/vnd.github+json", nil)
+		if err != nil {
+			return "", err
+		}
+		var files []struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Patch            string `json:"patch"`
+		}
+		if err := json.Unmarshal(raw, &files); err != nil {
+			return "", fmt.Errorf("解析 PR 文件列表失败: %w", err)
+		}
+		if len(files) == 0 {
+			break
+		}
+		for _, f := range files {
+			prev := f.PreviousFilename
+			if prev == "" {
+				prev = f.Filename
+			}
+			fmt.Fprintf(&out, "diff --git a/%s b/%s\n", prev, f.Filename)
+			if f.Patch != "" {
+				out.WriteString(f.Patch)
+				if !strings.HasSuffix(f.Patch, "\n") {
+					out.WriteByte('\n')
+				}
+			} else if f.Status != "" {
+				fmt.Fprintf(&out, "# (%s: GitHub API 未返回文本 patch，可能为二进制或超大文件)\n", f.Status)
+			}
+		}
+		if len(files) < 100 {
+			break
+		}
 	}
-	return string(raw), nil
+	return out.String(), nil
 }
 
 func (g *githubClient) upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error) {

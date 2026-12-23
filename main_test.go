@@ -431,3 +431,33 @@ func TestLoadConfigGitHubApp(t *testing.T) {
 		t.Fatal("expected error when App private key is missing")
 	}
 }
+
+func TestGetPRDiffFromFilesEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/pulls/12/files" {
+			_, _ = w.Write([]byte(`[
+				{"filename":"main.go","status":"modified","patch":"@@ -1 +1 @@\n-old\n+new"},
+				{"filename":"web/package-lock.json","status":"modified","patch":"@@ -1 +1 @@\n+junk"}
+			]`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	cfg.GitHubAPIBase = srv.URL
+	gh := newGitHubClient(cfg)
+
+	raw, err := gh.getPRDiff(t.Context(), "demo/app", 12)
+	if err != nil {
+		t.Fatalf("getPRDiff failed: %v", err)
+	}
+	filtered, kept, skipped := filterDiff(raw)
+	if len(kept) != 1 || kept[0] != "main.go" || len(skipped) != 1 || skipped[0] != "web/package-lock.json" {
+		t.Fatalf("unexpected filter result: kept=%v skipped=%v raw=%q", kept, skipped, raw)
+	}
+	if !strings.Contains(filtered, "+new") || strings.Contains(filtered, "junk") {
+		t.Fatalf("unexpected filtered diff: %q", filtered)
+	}
+}
