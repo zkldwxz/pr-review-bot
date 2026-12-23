@@ -4,7 +4,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -60,17 +68,20 @@ var (
 
 // Config 保存全部运行时配置，均由环境变量或 CLI 参数注入。
 type Config struct {
-	GitHubToken           string
-	GitHubOwner           string
-	GitHubAPIBase         string
-	AllowedRepos          map[string]bool
-	IgnoreRepos           map[string]bool
-	AllowForks            bool
-	ReviewDrafts          bool
-	ReviewExistingOnStart bool
-	PollInterval          time.Duration
-	MaxReviewsPerPoll     int
-	StatePath             string
+	GitHubToken             string
+	GitHubAppID             string
+	GitHubAppInstallationID string
+	GitHubAppPrivateKey     *rsa.PrivateKey
+	GitHubOwner             string
+	GitHubAPIBase           string
+	AllowedRepos            map[string]bool
+	IgnoreRepos             map[string]bool
+	AllowForks              bool
+	ReviewDrafts            bool
+	ReviewExistingOnStart   bool
+	PollInterval            time.Duration
+	MaxReviewsPerPoll       int
+	StatePath               string
 
 	LLMAPIBase       string
 	LLMAPIKey        string
@@ -153,20 +164,44 @@ func envOr(key, def string) string {
 	return def
 }
 
+// parseRSAPrivateKey 解析 PEM 编码的 RSA 私钥（兼容 PKCS#1 与 PKCS#8）。
+func parseRSAPrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, errors.New("无法解析 GitHub App PEM 私钥")
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("解析 GitHub App 私钥失败（仅支持 PKCS#1/PKCS#8 RSA）: %w", err)
+	}
+	rsaKey, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("GitHub App 私钥不是 RSA 类型")
+	}
+	return rsaKey, nil
+}
+
 // loadConfig 从环境变量读取并校验配置。
 func loadConfig() (Config, error) {
+	keyFile := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY_FILE"))
+	keyInline := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
 	cfg := Config{
-		GitHubToken:           strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
-		GitHubOwner:           strings.TrimSpace(os.Getenv("GITHUB_OWNER")),
-		GitHubAPIBase:         strings.TrimRight(envOr("GITHUB_API_BASE", "https://api.github.com"), "/"),
-		AllowedRepos:          parseSet(os.Getenv("ALLOWED_REPOS")),
-		IgnoreRepos:           parseSet(os.Getenv("IGNORE_REPOS")),
-		AllowForks:            parseBool(os.Getenv("ALLOW_FORK_PRS"), false),
-		ReviewDrafts:          parseBool(os.Getenv("REVIEW_DRAFTS"), false),
-		ReviewExistingOnStart: parseBool(os.Getenv("REVIEW_EXISTING_ON_START"), false),
-		PollInterval:          time.Duration(parseIntEnv("POLL_INTERVAL_SECONDS", 60, 15)) * time.Second,
-		MaxReviewsPerPoll:     parseIntEnv("MAX_REVIEWS_PER_POLL", 5, 1),
-		StatePath:             envOr("STATE_PATH", "/data/state.json"),
+		GitHubToken:             strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
+		GitHubAppID:             strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
+		GitHubAppInstallationID: strings.TrimSpace(os.Getenv("GITHUB_APP_INSTALLATION_ID")),
+		GitHubOwner:             strings.TrimSpace(os.Getenv("GITHUB_OWNER")),
+		GitHubAPIBase:           strings.TrimRight(envOr("GITHUB_API_BASE", "https://api.github.com"), "/"),
+		AllowedRepos:            parseSet(os.Getenv("ALLOWED_REPOS")),
+		IgnoreRepos:             parseSet(os.Getenv("IGNORE_REPOS")),
+		AllowForks:              parseBool(os.Getenv("ALLOW_FORK_PRS"), false),
+		ReviewDrafts:            parseBool(os.Getenv("REVIEW_DRAFTS"), false),
+		ReviewExistingOnStart:   parseBool(os.Getenv("REVIEW_EXISTING_ON_START"), false),
+		PollInterval:            time.Duration(parseIntEnv("POLL_INTERVAL_SECONDS", 60, 15)) * time.Second,
+		MaxReviewsPerPoll:       parseIntEnv("MAX_REVIEWS_PER_POLL", 5, 1),
+		StatePath:               envOr("STATE_PATH", "/data/state.json"),
 
 		LLMAPIBase:       strings.TrimRight(strings.TrimSpace(os.Getenv("REVIEW_API_BASE")), "/"),
 		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
@@ -194,12 +229,43 @@ func loadConfig() (Config, error) {
 		}
 	}
 
+	useApp := cfg.GitHubAppID != "" || cfg.GitHubAppInstallationID != "" || keyFile != "" || keyInline != ""
 	var missing []string
-	if cfg.GitHubToken == "" {
-		missing = append(missing, "GITHUB_TOKEN")
-	}
-	if cfg.GitHubOwner == "" && len(cfg.AllowedRepos) == 0 {
-		missing = append(missing, "GITHUB_OWNER (or ALLOWED_REPOS)")
+	if useApp {
+		if cfg.GitHubAppID == "" {
+			missing = append(missing, "GITHUB_APP_ID")
+		}
+		switch {
+		case keyFile != "":
+			b, err := os.ReadFile(keyFile)
+			if err != nil {
+				return Config{}, fmt.Errorf("读取 GITHUB_APP_PRIVATE_KEY_FILE 失败: %w", err)
+			}
+			key, err := parseRSAPrivateKey(b)
+			if err != nil {
+				return Config{}, err
+			}
+			cfg.GitHubAppPrivateKey = key
+		case keyInline != "":
+			normalized := strings.ReplaceAll(keyInline, `\n`, "\n")
+			key, err := parseRSAPrivateKey([]byte(normalized))
+			if err != nil {
+				return Config{}, err
+			}
+			cfg.GitHubAppPrivateKey = key
+		default:
+			missing = append(missing, "GITHUB_APP_PRIVATE_KEY_FILE (or GITHUB_APP_PRIVATE_KEY)")
+		}
+		if cfg.GitHubOwner == "" && len(cfg.AllowedRepos) == 0 && cfg.GitHubAppInstallationID == "" {
+			missing = append(missing, "GITHUB_OWNER (or GITHUB_APP_INSTALLATION_ID / ALLOWED_REPOS)")
+		}
+	} else {
+		if cfg.GitHubToken == "" {
+			missing = append(missing, "GITHUB_TOKEN (or GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY_FILE)")
+		}
+		if cfg.GitHubOwner == "" && len(cfg.AllowedRepos) == 0 {
+			missing = append(missing, "GITHUB_OWNER (or ALLOWED_REPOS)")
+		}
 	}
 	if cfg.LLMAPIBase == "" {
 		missing = append(missing, "REVIEW_API_BASE")
@@ -365,23 +431,163 @@ type ghBackend interface {
 	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
 }
 
+// githubAppAuth 使用纯标准库生成 RS256 JWT 并缓存/自动刷新 Installation Token。
+type githubAppAuth struct {
+	appID          string
+	installationID string
+	owner          string
+	privateKey     *rsa.PrivateKey
+	now            func() time.Time
+
+	mu        sync.Mutex
+	cachedTok string
+	expiresAt time.Time
+}
+
+func signAppJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error) {
+	headerJSON := []byte(`{"alg":"RS256","typ":"JWT"}`)
+	claimsJSON, err := json.Marshal(map[string]any{
+		"iat": now.Add(-60 * time.Second).Unix(),
+		"exp": now.Add(9 * time.Minute).Unix(),
+		"iss": appID,
+	})
+	if err != nil {
+		return "", err
+	}
+	enc := base64.RawURLEncoding
+	signingInput := enc.EncodeToString(headerJSON) + "." + enc.EncodeToString(claimsJSON)
+	digest := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", fmt.Errorf("签发 GitHub App JWT 失败: %w", err)
+	}
+	return signingInput + "." + enc.EncodeToString(sig), nil
+}
+
+func (a *githubAppAuth) token(ctx context.Context, g *githubClient) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.now()
+	// 提前 2 分钟刷新，避免 1 小时有效的 Installation Token 在请求途中过期。
+	if a.cachedTok != "" && now.Add(2*time.Minute).Before(a.expiresAt) {
+		return a.cachedTok, nil
+	}
+
+	jwt, err := signAppJWT(a.appID, a.privateKey, now)
+	if err != nil {
+		return "", err
+	}
+	if a.installationID == "" {
+		id, err := a.resolveInstallationID(ctx, g, jwt)
+		if err != nil {
+			return "", err
+		}
+		a.installationID = id
+	}
+	raw, err := g.doWithToken(ctx, http.MethodPost, fmt.Sprintf("app/installations/%s/access_tokens", a.installationID), "application/vnd.github+json", jwt, nil)
+	if err != nil {
+		return "", fmt.Errorf("换取 GitHub App Installation Token 失败: %w", err)
+	}
+	var resp struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("解析 Installation Token 响应失败: %w", err)
+	}
+	if resp.Token == "" {
+		return "", errors.New("GitHub App 返回空 Installation Token")
+	}
+	if resp.ExpiresAt.IsZero() {
+		resp.ExpiresAt = now.Add(55 * time.Minute)
+	}
+	a.cachedTok = resp.Token
+	a.expiresAt = resp.ExpiresAt
+	return a.cachedTok, nil
+}
+
+func (a *githubAppAuth) resolveInstallationID(ctx context.Context, g *githubClient, jwt string) (string, error) {
+	var all []struct {
+		ID      int64 `json:"id"`
+		Account struct {
+			Login string `json:"login"`
+		} `json:"account"`
+	}
+	for page := 1; page <= 10; page++ {
+		raw, err := g.doWithToken(ctx, http.MethodGet, fmt.Sprintf("app/installations?per_page=100&page=%d", page), "application/vnd.github+json", jwt, nil)
+		if err != nil {
+			return "", fmt.Errorf("查询 GitHub App 安装列表失败: %w", err)
+		}
+		var items []struct {
+			ID      int64 `json:"id"`
+			Account struct {
+				Login string `json:"login"`
+			} `json:"account"`
+		}
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return "", fmt.Errorf("解析 GitHub App 安装列表失败: %w", err)
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, it := range items {
+			if a.owner != "" && strings.EqualFold(it.Account.Login, a.owner) {
+				return strconv.FormatInt(it.ID, 10), nil
+			}
+			all = append(all, it)
+		}
+		if len(items) < 100 {
+			break
+		}
+	}
+	if a.owner == "" && len(all) == 1 {
+		return strconv.FormatInt(all[0].ID, 10), nil
+	}
+	return "", fmt.Errorf("未找到匹配的 GitHub App 安装（owner=%q，共 %d 个安装），请检查是否已安装 App 或显式设置 GITHUB_APP_INSTALLATION_ID", a.owner, len(all))
+}
+
 type githubClient struct {
 	apiBase   string
 	token     string
+	appAuth   *githubAppAuth
 	userAgent string
 	client    *http.Client
 }
 
 func newGitHubClient(cfg Config) *githubClient {
+	var appAuth *githubAppAuth
+	if cfg.GitHubAppID != "" && cfg.GitHubAppPrivateKey != nil {
+		appAuth = &githubAppAuth{
+			appID:          cfg.GitHubAppID,
+			installationID: cfg.GitHubAppInstallationID,
+			owner:          cfg.GitHubOwner,
+			privateKey:     cfg.GitHubAppPrivateKey,
+			now:            time.Now,
+		}
+	}
 	return &githubClient{
 		apiBase:   strings.TrimRight(cfg.GitHubAPIBase, "/"),
 		token:     cfg.GitHubToken,
+		appAuth:   appAuth,
 		userAgent: cfg.UserAgent,
 		client:    &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
 func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
+	tok := g.token
+	if g.appAuth != nil {
+		var err error
+		tok, err = g.appAuth.token(ctx, g)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return g.doWithToken(ctx, method, relPath, accept, tok, payload)
+}
+
+func (g *githubClient) doWithToken(ctx context.Context, method, relPath, accept, token string, payload any) ([]byte, error) {
 	url := relPath
 	if !strings.HasPrefix(relPath, "http") {
 		url = g.apiBase + "/" + strings.TrimLeft(relPath, "/")
@@ -398,7 +604,7 @@ func (g *githubClient) do(ctx context.Context, method, relPath, accept string, p
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", accept)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", g.userAgent)
@@ -436,17 +642,32 @@ func (g *githubClient) listRepos(ctx context.Context, cfg Config) ([]string, err
 		sort.Strings(repos)
 		return repos, nil
 	}
+	type repoItem struct {
+		FullName string `json:"full_name"`
+		Archived bool   `json:"archived"`
+	}
 	for page := 1; page <= 20; page++ {
-		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("user/repos?affiliation=owner&per_page=100&page=%d", page), "application/vnd.github+json", nil)
-		if err != nil {
-			return nil, err
-		}
-		var items []struct {
-			FullName string `json:"full_name"`
-			Archived bool   `json:"archived"`
-		}
-		if err := json.Unmarshal(raw, &items); err != nil {
-			return nil, err
+		var items []repoItem
+		if g.appAuth != nil {
+			raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("installation/repositories?per_page=100&page=%d", page), "application/vnd.github+json", nil)
+			if err != nil {
+				return nil, err
+			}
+			var wrapper struct {
+				Repositories []repoItem `json:"repositories"`
+			}
+			if err := json.Unmarshal(raw, &wrapper); err != nil {
+				return nil, err
+			}
+			items = wrapper.Repositories
+		} else {
+			raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("user/repos?affiliation=owner&per_page=100&page=%d", page), "application/vnd.github+json", nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return nil, err
+			}
 		}
 		if len(items) == 0 {
 			break
@@ -456,7 +677,7 @@ func (g *githubClient) listRepos(ctx context.Context, cfg Config) ([]string, err
 				continue
 			}
 			owner, _, _ := strings.Cut(it.FullName, "/")
-			if strings.EqualFold(owner, cfg.GitHubOwner) && !cfg.IgnoreRepos[strings.ToLower(it.FullName)] {
+			if (cfg.GitHubOwner == "" || strings.EqualFold(owner, cfg.GitHubOwner)) && !cfg.IgnoreRepos[strings.ToLower(it.FullName)] {
 				repos = append(repos, it.FullName)
 			}
 		}
@@ -827,8 +1048,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	logLine("启动 pr-review-bot (Go)：owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
-		cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
+	authMode := "pat"
+	if cfg.GitHubAppID != "" {
+		authMode = "app:" + cfg.GitHubAppID
+	}
+	logLine("启动 pr-review-bot (Go)：auth=%s owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
+		authMode, cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
 
 	for {
 		count, err := pollOnce(ctx, cfg, gh, reviewed, firstBoot, callOpenAICompatible)

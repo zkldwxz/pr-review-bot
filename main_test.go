@@ -2,13 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -244,5 +252,182 @@ func TestParsePRRef(t *testing.T) {
 	}
 	if _, _, err := parsePRRef("bad-ref"); err == nil {
 		t.Fatal("expected error for bad ref")
+	}
+}
+
+func generateTestRSAKey(t *testing.T) (*rsa.PrivateKey, []byte, []byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs1 := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	der8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8 := pem.EncodeToMemory(&pem.Block{
+		Type:  "PRIVATE KEY",
+		Bytes: der8,
+	})
+	return key, pkcs1, pkcs8
+}
+
+func verifyJWT(t *testing.T, pub *rsa.PublicKey, token string, wantIss string) {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT parts, got %d", len(parts))
+	}
+	signingInput := parts[0] + "." + parts[1]
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("decode sig: %v", err)
+	}
+	digest := sha256.Sum256([]byte(signingInput))
+	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
+		t.Fatalf("JWT signature invalid: %v", err)
+	}
+	claimsBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode claims: %v", err)
+	}
+	var claims struct {
+		Iss string `json:"iss"`
+		Iat int64  `json:"iat"`
+		Exp int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
+		t.Fatalf("unmarshal claims: %v", err)
+	}
+	if claims.Iss != wantIss {
+		t.Fatalf("expected iss=%q, got %q", wantIss, claims.Iss)
+	}
+	if claims.Exp <= claims.Iat || claims.Exp-claims.Iat > 600 {
+		t.Fatalf("unexpected JWT lifetime: iat=%d exp=%d", claims.Iat, claims.Exp)
+	}
+}
+
+func TestParseRSAPrivateKeyFormats(t *testing.T) {
+	_, pkcs1, pkcs8 := generateTestRSAKey(t)
+	if _, err := parseRSAPrivateKey(pkcs1); err != nil {
+		t.Fatalf("pkcs1 parse failed: %v", err)
+	}
+	if _, err := parseRSAPrivateKey(pkcs8); err != nil {
+		t.Fatalf("pkcs8 parse failed: %v", err)
+	}
+	if _, err := parseRSAPrivateKey([]byte("not-a-pem")); err == nil {
+		t.Fatal("expected error for invalid PEM")
+	}
+}
+
+func TestGitHubAppAuthLifecycleAndListRepos(t *testing.T) {
+	key, _, _ := generateTestRSAKey(t)
+	baseNow := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	var curNow atomic.Int64
+	curNow.Store(baseNow.Unix())
+	getNow := func() time.Time { return time.Unix(curNow.Load(), 0).UTC() }
+
+	var installLookups atomic.Int32
+	var tokenExchanges atomic.Int32
+	var hitUserRepos atomic.Bool
+	var hitInstRepos atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+			verifyJWT(t, &key.PublicKey, auth, "123456")
+			installLookups.Add(1)
+			_, _ = w.Write([]byte(`[{"id":111,"account":{"login":"other"}},{"id":222,"account":{"login":"Demo"}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/222/access_tokens":
+			verifyJWT(t, &key.PublicKey, auth, "123456")
+			n := tokenExchanges.Add(1)
+			exp := getNow().Add(1 * time.Hour).Format(time.RFC3339)
+			_, _ = w.Write([]byte(`{"token":"ghs_tok_` + string(rune('0'+n)) + `","expires_at":"` + exp + `"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories":
+			hitInstRepos.Store(true)
+			if auth != "ghs_tok_1" && auth != "ghs_tok_2" {
+				t.Errorf("unexpected installation token: %q", auth)
+			}
+			_, _ = w.Write([]byte(`{"repositories":[{"full_name":"demo/active","archived":false},{"full_name":"demo/old","archived":true},{"full_name":"demo/ignored","archived":false}]}`))
+		case r.URL.Path == "/user/repos":
+			hitUserRepos.Store(true)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	cfg.GitHubToken = ""
+	cfg.GitHubAppID = "123456"
+	cfg.GitHubAppPrivateKey = key
+	cfg.GitHubAPIBase = srv.URL
+	cfg.IgnoreRepos["demo/ignored"] = true
+
+	gh := newGitHubClient(cfg)
+	gh.appAuth.now = getNow
+
+	repos, err := gh.listRepos(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("listRepos app mode failed: %v", err)
+	}
+	if len(repos) != 1 || repos[0] != "demo/active" {
+		t.Fatalf("unexpected repos: %v", repos)
+	}
+	if hitUserRepos.Load() || !hitInstRepos.Load() {
+		t.Fatalf("expected /installation/repositories only, user=%v inst=%v", hitUserRepos.Load(), hitInstRepos.Load())
+	}
+
+	// Token is cached across calls while more than 2 minutes remain.
+	curNow.Store(baseNow.Add(50 * time.Minute).Unix())
+	if _, err := gh.listRepos(t.Context(), cfg); err != nil {
+		t.Fatalf("second listRepos failed: %v", err)
+	}
+	if installLookups.Load() != 1 || tokenExchanges.Load() != 1 {
+		t.Fatalf("expected cached token, lookups=%d exchanges=%d", installLookups.Load(), tokenExchanges.Load())
+	}
+
+	// Within 2 minutes of expiry, refreshes installation token without re-resolving installation ID.
+	curNow.Store(baseNow.Add(59 * time.Minute).Unix())
+	if _, err := gh.listRepos(t.Context(), cfg); err != nil {
+		t.Fatalf("refresh listRepos failed: %v", err)
+	}
+	if installLookups.Load() != 1 || tokenExchanges.Load() != 2 {
+		t.Fatalf("expected single refresh, lookups=%d exchanges=%d", installLookups.Load(), tokenExchanges.Load())
+	}
+}
+
+func TestLoadConfigGitHubApp(t *testing.T) {
+	_, pkcs1, _ := generateTestRSAKey(t)
+	pemPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(pemPath, pkcs1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GITHUB_APP_ID", "987654")
+	t.Setenv("GITHUB_APP_INSTALLATION_ID", "")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY_FILE", pemPath)
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", "")
+	t.Setenv("GITHUB_OWNER", "demo")
+	t.Setenv("REVIEW_API_BASE", "https://api.example.com/v1")
+	t.Setenv("REVIEW_API_KEY", "test-key")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("expected valid App config, got %v", err)
+	}
+	if cfg.GitHubAppID != "987654" || cfg.GitHubAppPrivateKey == nil {
+		t.Fatalf("unexpected App config: id=%q key=%v", cfg.GitHubAppID, cfg.GitHubAppPrivateKey != nil)
+	}
+
+	t.Setenv("GITHUB_APP_PRIVATE_KEY_FILE", "")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when App private key is missing")
 	}
 }

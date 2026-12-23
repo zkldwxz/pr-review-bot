@@ -27,6 +27,25 @@ docker compose run --rm pr-review-bot --review-pr owner/repo#123
 docker compose run --rm pr-review-bot --review-pr owner/repo#123 --model model-deep --dry-run
 ```
 
+### 使用 GitHub App 身份（推荐）
+
+使用 GitHub App 可让审查评论显示为 `<app-name>[bot]`，无需注册第二个账号，且 Installation Token 每小时自动轮换。
+
+1. 在 GitHub `Settings → Developer settings → GitHub Apps → New GitHub App` 创建应用：
+   - 取消勾选 `Webhook → Active`（本工具为轮询模式，无需公网地址）。
+   - 最小仓库权限：`Metadata: Read-only`、`Pull requests: Read and write`。
+2. 记录 `App ID`，点击 `Generate a private key` 下载 `.pem` 私钥（权限设为 `0600`，建议 `chown 10001:10001`）。
+3. 在 `Install App` 中将该应用安装到你的账号（全部仓库或指定仓库）。
+4. 将 `.pem` 只读挂载进容器（例如在 `compose.yaml` 增加 `- ./github-app.pem:/run/secrets/github-app.pem:ro`），并在 `.env` 中配置：
+
+```env
+GITHUB_APP_ID=123456
+GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem
+# 可选：留空时按 GITHUB_OWNER 自动匹配对应安装
+# GITHUB_APP_INSTALLATION_ID=
+GITHUB_OWNER=your-github-username
+```
+
 ## 常用参数
 
 - `--once`：仅执行一轮轮询后退出
@@ -38,8 +57,12 @@ docker compose run --rm pr-review-bot --review-pr owner/repo#123 --model model-d
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `GITHUB_TOKEN` | 必填 | GitHub PAT（建议最小权限：Metadata read + Pull requests read/write） |
-| `GITHUB_OWNER` | 必填* | 扫描该账号名下所有未归档仓库（或用 `ALLOWED_REPOS` 显式指定） |
+| `GITHUB_APP_ID` | 空 | GitHub App ID（与私钥同时配置时启用 App 模式） |
+| `GITHUB_APP_INSTALLATION_ID` | 空 | 可选：安装 ID；留空时按 `GITHUB_OWNER` 自动匹配 |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | 空 | GitHub App `.pem` 私钥文件路径（支持 PKCS#1 / PKCS#8 RSA） |
+| `GITHUB_APP_PRIVATE_KEY` | 空 | 内联 PEM 私钥（换行用 `\n` 转义，二选一） |
+| `GITHUB_TOKEN` | 必填* | PAT 模式令牌（未配置 GitHub App 时必填；建议最小权限：Metadata read + Pull requests read/write） |
+| `GITHUB_OWNER` | 必填* | 扫描该账号名下所有未归档仓库（或用 `ALLOWED_REPOS` / `GITHUB_APP_INSTALLATION_ID` 指定） |
 | `ALLOWED_REPOS` | 空 | 逗号分隔白名单；非空时优先于 `GITHUB_OWNER` |
 | `IGNORE_REPOS` | 空 | 逗号分隔黑名单 |
 | `REVIEW_API_BASE` | 必填 | OpenAI 兼容网关基地址，如 `https://api.example.com/v1` |
