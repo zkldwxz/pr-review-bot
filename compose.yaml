@@ -1,5 +1,6 @@
 services:
   pr-review-bot:
+    image: pr-review-bot:latest
     build: .
     container_name: pr-review-bot
     restart: unless-stopped
@@ -9,12 +10,12 @@ services:
       - ./data:/data
     read_only: true
     tmpfs:
-      - /tmp:size=16m,noexec,nosuid
+      - /tmp:size=8m,noexec,nosuid
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 256m
+    mem_limit: 64m
     cpus: 0.5
     logging:
       driver: json-file

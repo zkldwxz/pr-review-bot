@@ -1,0 +1,850 @@
+// Command pr-review-bot 轻量自托管 GitHub PR 自动代码审查机器人（轮询模式，零第三方依赖）。
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const commentMarker = "<!-- pr-review-bot -->"
+
+const defaultSystemPrompt = `你是一名严谨的高级代码审查工程师，用简体中文输出结论。
+只关注真实问题：逻辑 Bug、边界条件、安全漏洞、并发/竞态、资源泄漏、破坏性回归、错误吞没或与 CI/部署不兼容之处。
+不要挑剔纯格式、命名偏好、注释风格等无关紧要的细节。
+
+输出格式要求：
+1. 若未发现需要修改的实质性问题，第一行写：` + "`未发现明显问题`" + `，并简短说明检查范围即可。
+2. 若发现问题，按严重度（🔴 严重 / 🟡 一般）逐条列出：文件路径、行号或位置、具体触发场景、影响与修复建议。
+3. 保持精炼直接，不复述整个 diff。`
+
+var skipBasenames = map[string]bool{
+	"package-lock.json": true,
+	"bun.lock":          true,
+	"bun.lockb":         true,
+	"pnpm-lock.yaml":    true,
+	"yarn.lock":         true,
+	"go.sum":            true,
+	"Cargo.lock":        true,
+	"uv.lock":           true,
+	"poetry.lock":       true,
+}
+
+var skipSuffixes = []string{
+	".min.js", ".min.css", ".map",
+	".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
+	".pdf", ".woff", ".woff2",
+}
+
+var skipPathParts = []string{"/dist/", "/build/", "/node_modules/", "/vendor/"}
+
+var (
+	diffHeaderRe = regexp.MustCompile(`(?m)^diff --git a/(.+?) b/(.+?)$`)
+	prRefRe      = regexp.MustCompile(`^([^/\s]+/[^#\s]+)#(\d+)$`)
+)
+
+// Config 保存全部运行时配置，均由环境变量或 CLI 参数注入。
+type Config struct {
+	GitHubToken           string
+	GitHubOwner           string
+	GitHubAPIBase         string
+	AllowedRepos          map[string]bool
+	IgnoreRepos           map[string]bool
+	AllowForks            bool
+	ReviewDrafts          bool
+	ReviewExistingOnStart bool
+	PollInterval          time.Duration
+	MaxReviewsPerPoll     int
+	StatePath             string
+
+	LLMAPIBase       string
+	LLMAPIKey        string
+	LLMModelFast     string
+	LLMModelDeep     string
+	LLMModelFallback string
+	LLMDeepThreshold int
+	LLMMaxDiffChars  int
+	LLMSendSampling  bool
+	LLMTimeout       time.Duration
+	UserAgent        string
+	SystemPrompt     string
+}
+
+// PR 表示 GitHub REST API 返回的精简 Pull Request 视图。
+type PR struct {
+	Number int    `json:"number"`
+	State  string `json:"state"`
+	Draft  bool   `json:"draft"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Head   struct {
+		SHA  string `json:"sha"`
+		Repo *struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"head"`
+	Base struct {
+		Repo *struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"base"`
+}
+
+type stateFile struct {
+	Version  int               `json:"version"`
+	Reviewed map[string]string `json:"reviewed"`
+}
+
+func logLine(format string, args ...any) {
+	ts := time.Now().UTC().Format(time.RFC3339)
+	fmt.Printf("[%s] %s\n", ts, fmt.Sprintf(format, args...))
+}
+
+func parseBool(raw string, def bool) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return def
+	}
+	return s == "1" || s == "true" || s == "yes" || s == "on"
+}
+
+func parseIntEnv(key string, def, minVal int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minVal {
+		return def
+	}
+	return n
+}
+
+func parseSet(raw string) map[string]bool {
+	out := make(map[string]bool)
+	for _, item := range strings.Split(raw, ",") {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v != "" {
+			out[v] = true
+		}
+	}
+	return out
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// loadConfig 从环境变量读取并校验配置。
+func loadConfig() (Config, error) {
+	cfg := Config{
+		GitHubToken:           strings.TrimSpace(os.Getenv("GITHUB_TOKEN")),
+		GitHubOwner:           strings.TrimSpace(os.Getenv("GITHUB_OWNER")),
+		GitHubAPIBase:         strings.TrimRight(envOr("GITHUB_API_BASE", "https://api.github.com"), "/"),
+		AllowedRepos:          parseSet(os.Getenv("ALLOWED_REPOS")),
+		IgnoreRepos:           parseSet(os.Getenv("IGNORE_REPOS")),
+		AllowForks:            parseBool(os.Getenv("ALLOW_FORK_PRS"), false),
+		ReviewDrafts:          parseBool(os.Getenv("REVIEW_DRAFTS"), false),
+		ReviewExistingOnStart: parseBool(os.Getenv("REVIEW_EXISTING_ON_START"), false),
+		PollInterval:          time.Duration(parseIntEnv("POLL_INTERVAL_SECONDS", 60, 15)) * time.Second,
+		MaxReviewsPerPoll:     parseIntEnv("MAX_REVIEWS_PER_POLL", 5, 1),
+		StatePath:             envOr("STATE_PATH", "/data/state.json"),
+
+		LLMAPIBase:       strings.TrimRight(strings.TrimSpace(os.Getenv("REVIEW_API_BASE")), "/"),
+		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
+		LLMModelFast:     envOr("REVIEW_MODEL", "gpt-4o-mini"),
+		LLMModelDeep:     strings.TrimSpace(os.Getenv("REVIEW_MODEL_DEEP")),
+		LLMModelFallback: strings.TrimSpace(os.Getenv("REVIEW_FALLBACK_MODEL")),
+		LLMDeepThreshold: parseIntEnv("REVIEW_DEEP_THRESHOLD", 8000, 1000),
+		LLMMaxDiffChars:  parseIntEnv("REVIEW_MAX_DIFF_CHARS", 60000, 2000),
+		// 部分 OpenAI 兼容网关/推理模型拒绝 temperature 与 max_tokens，默认不发。
+		LLMSendSampling: parseBool(os.Getenv("REVIEW_SEND_SAMPLING_PARAMS"), false),
+		LLMTimeout:      time.Duration(parseIntEnv("REVIEW_TIMEOUT_SECONDS", 120, 15)) * time.Second,
+		UserAgent:       envOr("USER_AGENT", "pr-review-bot/1.0"),
+		SystemPrompt:    envOr("REVIEW_SYSTEM_PROMPT", defaultSystemPrompt),
+	}
+	if cfg.LLMModelDeep == "" {
+		cfg.LLMModelDeep = cfg.LLMModelFast
+	}
+	if p := strings.TrimSpace(os.Getenv("REVIEW_SYSTEM_PROMPT_FILE")); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return Config{}, fmt.Errorf("读取 REVIEW_SYSTEM_PROMPT_FILE 失败: %w", err)
+		}
+		if s := strings.TrimSpace(string(b)); s != "" {
+			cfg.SystemPrompt = s
+		}
+	}
+
+	var missing []string
+	if cfg.GitHubToken == "" {
+		missing = append(missing, "GITHUB_TOKEN")
+	}
+	if cfg.GitHubOwner == "" && len(cfg.AllowedRepos) == 0 {
+		missing = append(missing, "GITHUB_OWNER (or ALLOWED_REPOS)")
+	}
+	if cfg.LLMAPIBase == "" {
+		missing = append(missing, "REVIEW_API_BASE")
+	}
+	if cfg.LLMAPIKey == "" {
+		missing = append(missing, "REVIEW_API_KEY")
+	}
+	if len(missing) > 0 {
+		return Config{}, fmt.Errorf("缺少必要环境变量: %s", strings.Join(missing, ", "))
+	}
+	if !strings.HasPrefix(cfg.LLMAPIBase, "https://") && !strings.HasPrefix(cfg.LLMAPIBase, "http://") {
+		return Config{}, errors.New("REVIEW_API_BASE 必须以 http:// 或 https:// 开头")
+	}
+	return cfg, nil
+}
+
+// shouldSkipFile 判断路径是否属于锁文件、生成物或二进制资源。
+func shouldSkipFile(filePath string) bool {
+	norm := "/" + strings.TrimPrefix(filePath, "./")
+	base := path.Base(filePath)
+	if skipBasenames[base] {
+		return true
+	}
+	lower := strings.ToLower(base)
+	for _, suf := range skipSuffixes {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	for _, part := range skipPathParts {
+		if strings.Contains(norm, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterDiff 按 diff --git 头切分并过滤噪音文件。
+func filterDiff(raw string) (filtered string, keptFiles, skippedFiles []string) {
+	lines := strings.SplitAfter(raw, "\n")
+	var chunks []string
+	var cur strings.Builder
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") && cur.Len() > 0 {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+		cur.WriteString(line)
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+
+	var kept strings.Builder
+	for _, chunk := range chunks {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		filePath := ""
+		if m := diffHeaderRe.FindStringSubmatch(chunk); m != nil {
+			filePath = m[2]
+		}
+		if filePath != "" && shouldSkipFile(filePath) {
+			skippedFiles = append(skippedFiles, filePath)
+			continue
+		}
+		kept.WriteString(chunk)
+		if filePath != "" {
+			keptFiles = append(keptFiles, filePath)
+		}
+	}
+	return kept.String(), keptFiles, skippedFiles
+}
+
+func selectModel(cfg Config, diffLen int, override string) string {
+	if s := strings.TrimSpace(override); s != "" {
+		return s
+	}
+	if diffLen >= cfg.LLMDeepThreshold {
+		return cfg.LLMModelDeep
+	}
+	return cfg.LLMModelFast
+}
+
+func isReviewablePR(cfg Config, repo string, pr PR) (bool, string) {
+	repoKey := strings.ToLower(repo)
+	if cfg.IgnoreRepos[repoKey] {
+		return false, "ignored_repo"
+	}
+	if len(cfg.AllowedRepos) > 0 && !cfg.AllowedRepos[repoKey] {
+		return false, "not_in_allowlist"
+	}
+	if len(cfg.AllowedRepos) == 0 && cfg.GitHubOwner != "" {
+		owner, _, _ := strings.Cut(repo, "/")
+		if !strings.EqualFold(owner, cfg.GitHubOwner) {
+			return false, "owner_mismatch"
+		}
+	}
+	if pr.State != "open" {
+		return false, "not_open"
+	}
+	if pr.Draft && !cfg.ReviewDrafts {
+		return false, "draft"
+	}
+	headRepo := ""
+	if pr.Head.Repo != nil {
+		headRepo = pr.Head.Repo.FullName
+	}
+	baseRepo := repo
+	if pr.Base.Repo != nil && pr.Base.Repo.FullName != "" {
+		baseRepo = pr.Base.Repo.FullName
+	}
+	if !cfg.AllowForks && (headRepo == "" || !strings.EqualFold(headRepo, baseRepo)) {
+		return false, "fork_pr"
+	}
+	return true, ""
+}
+
+func loadState(filePath string) (map[string]string, bool, error) {
+	b, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return make(map[string]string), true, nil
+		}
+		return nil, false, err
+	}
+	var sf stateFile
+	if err := json.Unmarshal(b, &sf); err != nil {
+		return nil, false, fmt.Errorf("解析状态文件失败: %w", err)
+	}
+	if sf.Reviewed == nil {
+		sf.Reviewed = make(map[string]string)
+	}
+	return sf.Reviewed, false, nil
+}
+
+func saveState(filePath string, reviewed map[string]string) error {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(stateFile{Version: 1, Reviewed: reviewed}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := filePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ghBackend 便于离线测试替换 GitHub REST 交互。
+type ghBackend interface {
+	listRepos(ctx context.Context, cfg Config) ([]string, error)
+	listOpenPRs(ctx context.Context, repo string) ([]PR, error)
+	getPR(ctx context.Context, repo string, number int) (PR, error)
+	getPRDiff(ctx context.Context, repo string, number int) (string, error)
+	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
+}
+
+type githubClient struct {
+	apiBase   string
+	token     string
+	userAgent string
+	client    *http.Client
+}
+
+func newGitHubClient(cfg Config) *githubClient {
+	return &githubClient{
+		apiBase:   strings.TrimRight(cfg.GitHubAPIBase, "/"),
+		token:     cfg.GitHubToken,
+		userAgent: cfg.UserAgent,
+		client:    &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
+	url := relPath
+	if !strings.HasPrefix(relPath, "http") {
+		url = g.apiBase + "/" + strings.TrimLeft(relPath, "/")
+	}
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+g.token)
+	req.Header.Set("Accept", accept)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", g.userAgent)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := string(data)
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		return nil, fmt.Errorf("GitHub API %s %s HTTP %d: %s", method, relPath, resp.StatusCode, snippet)
+	}
+	return data, nil
+}
+
+func (g *githubClient) listRepos(ctx context.Context, cfg Config) ([]string, error) {
+	var repos []string
+	if len(cfg.AllowedRepos) > 0 {
+		for r := range cfg.AllowedRepos {
+			if !cfg.IgnoreRepos[strings.ToLower(r)] {
+				repos = append(repos, r)
+			}
+		}
+		sort.Strings(repos)
+		return repos, nil
+	}
+	for page := 1; page <= 20; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("user/repos?affiliation=owner&per_page=100&page=%d", page), "application/vnd.github+json", nil)
+		if err != nil {
+			return nil, err
+		}
+		var items []struct {
+			FullName string `json:"full_name"`
+			Archived bool   `json:"archived"`
+		}
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, it := range items {
+			if it.Archived || it.FullName == "" {
+				continue
+			}
+			owner, _, _ := strings.Cut(it.FullName, "/")
+			if strings.EqualFold(owner, cfg.GitHubOwner) && !cfg.IgnoreRepos[strings.ToLower(it.FullName)] {
+				repos = append(repos, it.FullName)
+			}
+		}
+		if len(items) < 100 {
+			break
+		}
+	}
+	return repos, nil
+}
+
+func (g *githubClient) listOpenPRs(ctx context.Context, repo string) ([]PR, error) {
+	raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls?state=open&per_page=100&sort=updated&direction=desc", repo), "application/vnd.github+json", nil)
+	if err != nil {
+		return nil, err
+	}
+	var prs []PR
+	if err := json.Unmarshal(raw, &prs); err != nil {
+		return nil, err
+	}
+	return prs, nil
+}
+
+func (g *githubClient) getPR(ctx context.Context, repo string, number int) (PR, error) {
+	raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d", repo, number), "application/vnd.github+json", nil)
+	if err != nil {
+		return PR{}, err
+	}
+	var pr PR
+	if err := json.Unmarshal(raw, &pr); err != nil {
+		return PR{}, err
+	}
+	return pr, nil
+}
+
+func (g *githubClient) getPRDiff(ctx context.Context, repo string, number int) (string, error) {
+	raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d", repo, number), "application/vnd.github.v3.diff", nil)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (g *githubClient) upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error) {
+	var existingID int64
+	for page := 1; page <= 10; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100&page=%d", repo, number, page), "application/vnd.github+json", nil)
+		if err != nil {
+			return "", err
+		}
+		var items []struct {
+			ID   int64  `json:"id"`
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return "", err
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, it := range items {
+			if strings.Contains(it.Body, commentMarker) {
+				existingID = it.ID
+				break
+			}
+		}
+		if existingID != 0 || len(items) < 100 {
+			break
+		}
+	}
+
+	payload := map[string]string{"body": body}
+	if existingID != 0 {
+		if _, err := g.do(ctx, http.MethodPatch, fmt.Sprintf("repos/%s/issues/comments/%d", repo, existingID), "application/vnd.github+json", payload); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("updated:%d", existingID), nil
+	}
+	if _, err := g.do(ctx, http.MethodPost, fmt.Sprintf("repos/%s/issues/%d/comments", repo, number), "application/vnd.github+json", payload); err != nil {
+		return "", err
+	}
+	return "created", nil
+}
+
+type llmFunc func(ctx context.Context, cfg Config, model, userPrompt string) (string, error)
+
+func callOpenAICompatible(ctx context.Context, cfg Config, model, userPrompt string) (string, error) {
+	reqBody := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "system", "content": cfg.SystemPrompt},
+			{"role": "user", "content": userPrompt},
+		},
+	}
+	if cfg.LLMSendSampling {
+		reqBody["temperature"] = 0
+		reqBody["max_tokens"] = 2048
+	}
+	b, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.LLMAPIBase+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.LLMAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", cfg.UserAgent)
+
+	client := &http.Client{Timeout: cfg.LLMTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := string(raw)
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		return "", fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("解析 LLM 响应失败: %w", err)
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		return "", errors.New("LLM 返回空审查内容")
+	}
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func buildCommentBody(model, sha, reviewText string, keptCount, skippedCount int, truncated bool, maxDiffChars int) string {
+	meta := fmt.Sprintf("commit `%s` · 已审查 %d 个文件", shortSHA(sha), keptCount)
+	if skippedCount > 0 {
+		meta += fmt.Sprintf("，忽略 %d 个锁文件/生成物", skippedCount)
+	}
+	if truncated {
+		meta += fmt.Sprintf("，diff 截断至 %d 字符", maxDiffChars)
+	}
+	return fmt.Sprintf("%s\n### AI 代码审查（`%s`）\n\n%s\n\n<sub>%s</sub>", commentMarker, model, reviewText, meta)
+}
+
+func limitList(items []string, limit int) []string {
+	if len(items) > limit {
+		return items[:limit]
+	}
+	return items
+}
+
+func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, modelOverride string, dryRun bool, llm llmFunc) (string, error) {
+	rawDiff, err := gh.getPRDiff(ctx, repo, pr.Number)
+	if err != nil {
+		return "", err
+	}
+	filtered, keptFiles, skippedFiles := filterDiff(rawDiff)
+	if strings.TrimSpace(filtered) == "" {
+		note := fmt.Sprintf("%s\n### AI 代码审查\n\n本次 PR 仅包含锁文件/生成物或资源文件（忽略 %d 个文件），无需代码审查。\n\n<sub>commit `%s`</sub>",
+			commentMarker, len(skippedFiles), shortSHA(pr.Head.SHA))
+		if dryRun {
+			fmt.Println(note)
+		} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
+			return "", err
+		}
+		return "skipped", nil
+	}
+
+	truncated := false
+	if len(filtered) > cfg.LLMMaxDiffChars {
+		filtered = filtered[:cfg.LLMMaxDiffChars]
+		truncated = true
+	}
+
+	model := selectModel(cfg, len(filtered), modelOverride)
+	body := pr.Body
+	if len(body) > 2000 {
+		body = body[:2000]
+	}
+	parts := []string{
+		fmt.Sprintf("仓库：%s#%d", repo, pr.Number),
+		fmt.Sprintf("PR 标题：%s", pr.Title),
+	}
+	if strings.TrimSpace(body) != "" {
+		parts = append(parts, "PR 描述：\n"+body)
+	} else {
+		parts = append(parts, "PR 描述：（无）")
+	}
+	parts = append(parts, fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")))
+	if len(skippedFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("已忽略锁文件/生成物（%d）：%s", len(skippedFiles), strings.Join(limitList(skippedFiles, 20), ", ")))
+	}
+	if truncated {
+		parts = append(parts, fmt.Sprintf("注意：diff 超过 %d 字符已截断，请仅基于可见部分给出结论。", cfg.LLMMaxDiffChars))
+	}
+	parts = append(parts, "\n```diff\n"+filtered+"\n```")
+	prompt := strings.Join(parts, "\n\n")
+
+	reviewText, err := llm(ctx, cfg, model, prompt)
+	if err != nil {
+		if cfg.LLMModelFallback == "" || cfg.LLMModelFallback == model {
+			return "", err
+		}
+		logLine("%s#%d 主模型 %s 失败，尝试备选 %s: %v", repo, pr.Number, model, cfg.LLMModelFallback, err)
+		model = cfg.LLMModelFallback
+		reviewText, err = llm(ctx, cfg, model, prompt)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	comment := buildCommentBody(model, pr.Head.SHA, reviewText, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars)
+	if dryRun {
+		fmt.Println(comment)
+		return model, nil
+	}
+	action, err := gh.upsertPRComment(ctx, repo, pr.Number, comment)
+	if err != nil {
+		return "", err
+	}
+	logLine("%s#%d@%s 审查完成（%s, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), model, action)
+	return model, nil
+}
+
+func pollOnce(ctx context.Context, cfg Config, gh ghBackend, reviewed map[string]string, firstBoot bool, llm llmFunc) (int, error) {
+	repos, err := gh.listRepos(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	seedOnly := firstBoot && !cfg.ReviewExistingOnStart
+	processed := 0
+	dirty := false
+
+	for _, repo := range repos {
+		if ctx.Err() != nil {
+			break
+		}
+		prs, err := gh.listOpenPRs(ctx, repo)
+		if err != nil {
+			logLine("拉取 %s PR 列表失败: %v", repo, err)
+			continue
+		}
+		for _, pr := range prs {
+			if ctx.Err() != nil {
+				break
+			}
+			ok, _ := isReviewablePR(cfg, repo, pr)
+			if !ok || pr.Head.SHA == "" {
+				continue
+			}
+			key := fmt.Sprintf("%s#%d", repo, pr.Number)
+			if reviewed[key] == pr.Head.SHA {
+				continue
+			}
+			if seedOnly {
+				reviewed[key] = pr.Head.SHA
+				dirty = true
+				continue
+			}
+			if processed >= cfg.MaxReviewsPerPoll {
+				break
+			}
+			if _, err := reviewPR(ctx, cfg, gh, repo, pr, "", false, llm); err != nil {
+				logLine("审查 %s@%s 失败（下轮重试）: %v", key, shortSHA(pr.Head.SHA), err)
+				continue
+			}
+			reviewed[key] = pr.Head.SHA
+			processed++
+			if err := saveState(cfg.StatePath, reviewed); err != nil {
+				logLine("保存状态失败: %v", err)
+			}
+			dirty = false
+		}
+	}
+
+	if seedOnly {
+		if err := saveState(cfg.StatePath, reviewed); err != nil {
+			return 0, err
+		}
+		logLine("首次启动已建立基线（扫描 %d 个仓库，登记 %d 个存量 PR，跳过历史刷屏）", len(repos), len(reviewed))
+	} else if dirty {
+		if err := saveState(cfg.StatePath, reviewed); err != nil {
+			return processed, err
+		}
+	}
+	return processed, nil
+}
+
+func parsePRRef(ref string) (string, int, error) {
+	m := prRefRe.FindStringSubmatch(strings.TrimSpace(ref))
+	if m == nil {
+		return "", 0, fmt.Errorf("无效的 PR 引用（期望 owner/repo#123）: %s", ref)
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return "", 0, fmt.Errorf("无效的 PR 编号: %s", ref)
+	}
+	return m[1], n, nil
+}
+
+func main() {
+	once := flag.Bool("once", false, "只执行一轮扫描后退出")
+	prRef := flag.String("review-pr", "", "手动审查单个 PR，格式 owner/repo#123")
+	model := flag.String("model", "", "手动审查时覆盖模型名")
+	dryRun := flag.Bool("dry-run", false, "配合 --review-pr 使用，只打印不评论")
+	flag.Parse()
+
+	cfg, err := loadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "配置错误: %v\n", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	gh := newGitHubClient(cfg)
+
+	if *prRef != "" {
+		repo, number, err := parsePRRef(*prRef)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		pr, err := gh.getPR(ctx, repo, number)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "拉取 PR 失败: %v\n", err)
+			os.Exit(1)
+		}
+		if _, err := reviewPR(ctx, cfg, gh, repo, pr, *model, *dryRun, callOpenAICompatible); err != nil {
+			fmt.Fprintf(os.Stderr, "审查失败: %v\n", err)
+			os.Exit(1)
+		}
+		if !*dryRun && pr.Head.SHA != "" {
+			reviewed, _, err := loadState(cfg.StatePath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "读取状态失败: %v\n", err)
+				os.Exit(1)
+			}
+			reviewed[fmt.Sprintf("%s#%d", repo, number)] = pr.Head.SHA
+			if err := saveState(cfg.StatePath, reviewed); err != nil {
+				fmt.Fprintf(os.Stderr, "保存状态失败: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		return
+	}
+
+	reviewed, firstBoot, err := loadState(cfg.StatePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读取状态失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	logLine("启动 pr-review-bot (Go)：owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
+		cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
+
+	for {
+		count, err := pollOnce(ctx, cfg, gh, reviewed, firstBoot, callOpenAICompatible)
+		firstBoot = false
+		if err != nil {
+			logLine("轮询异常: %v", err)
+		} else if count > 0 {
+			logLine("本轮完成审查 %d 个 PR", count)
+		}
+		if *once || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(cfg.PollInterval):
+		}
+	}
+	logLine("收到停止信号，退出。")
+}

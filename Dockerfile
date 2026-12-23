@@ -1,15 +1,17 @@
-FROM python:3.12-slim
+FROM golang:1.27-alpine AS builder
 
-RUN useradd -u 10001 -m -s /usr/sbin/nologin bot \
-    && mkdir -p /app /data \
-    && chown bot:bot /data
+RUN apk add --no-cache ca-certificates
 
-WORKDIR /app
-COPY --chown=bot:bot bot.py /app/bot.py
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pr-review-bot .
 
-USER bot
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    STATE_PATH=/data/state.json
+FROM scratch
 
-ENTRYPOINT ["python3", "/app/bot.py"]
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/pr-review-bot /pr-review-bot
+
+USER 10001:10001
+ENV STATE_PATH=/data/state.json
+
+ENTRYPOINT ["/pr-review-bot"]
