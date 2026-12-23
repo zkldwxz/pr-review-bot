@@ -391,6 +391,32 @@ func selectModel(cfg Config, diffLen int, override string) string {
 	return cfg.LLMModelFast
 }
 
+func parseOwners(raw string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func ownerMatches(cfg Config, owner string) bool {
+	owners := parseOwners(cfg.GitHubOwner)
+	if len(owners) == 0 {
+		return true
+	}
+	for _, o := range owners {
+		if strings.EqualFold(o, owner) {
+			return true
+		}
+	}
+	return false
+}
+
 func isReviewablePR(cfg Config, repo string, pr PR) (bool, string) {
 	repoKey := strings.ToLower(repo)
 	if cfg.IgnoreRepos[repoKey] {
@@ -401,7 +427,7 @@ func isReviewablePR(cfg Config, repo string, pr PR) (bool, string) {
 	}
 	if len(cfg.AllowedRepos) == 0 && cfg.GitHubOwner != "" {
 		owner, _, _ := strings.Cut(repo, "/")
-		if !strings.EqualFold(owner, cfg.GitHubOwner) {
+		if !ownerMatches(cfg, owner) {
 			return false, "owner_mismatch"
 		}
 	}
@@ -472,20 +498,25 @@ type ghBackend interface {
 	getRepoRules(ctx context.Context, repo, ref string) (string, []string)
 	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
 	createPRReview(ctx context.Context, repo string, number int, req pullReviewRequest) (string, error)
-	authToken(ctx context.Context) (string, error)
+	authToken(ctx context.Context, repo string) (string, error)
 }
 
-// githubAppAuth 使用纯标准库生成 RS256 JWT 并缓存/自动刷新 Installation Token。
-type githubAppAuth struct {
-	appID          string
-	installationID string
-	owner          string
-	privateKey     *rsa.PrivateKey
-	now            func() time.Time
-
-	mu        sync.Mutex
-	cachedTok string
+type cachedInstall struct {
+	id        string
+	token     string
 	expiresAt time.Time
+}
+
+// githubAppAuth 使用纯标准库生成 RS256 JWT 并按账号/Org 分别缓存、自动刷新 Installation Token。
+type githubAppAuth struct {
+	appID         string
+	fixedInstID   string
+	defaultOwners []string
+	privateKey    *rsa.PrivateKey
+	now           func() time.Time
+
+	mu       sync.Mutex
+	installs map[string]*cachedInstall
 }
 
 func signAppJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error) {
@@ -508,30 +539,47 @@ func signAppJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error
 	return signingInput + "." + enc.EncodeToString(sig), nil
 }
 
-func (a *githubAppAuth) token(ctx context.Context, g *githubClient) (string, error) {
+func (a *githubAppAuth) tokenForOwner(ctx context.Context, g *githubClient, owner string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	key := strings.ToLower(strings.TrimSpace(owner))
+	if key == "" && len(a.defaultOwners) == 1 {
+		key = a.defaultOwners[0]
+	}
+	cacheKey := key
+	if a.fixedInstID != "" {
+		cacheKey = "fixed:" + a.fixedInstID
+	}
+	if a.installs == nil {
+		a.installs = make(map[string]*cachedInstall)
+	}
+	entry := a.installs[cacheKey]
+	if entry == nil {
+		entry = &cachedInstall{id: a.fixedInstID}
+		a.installs[cacheKey] = entry
+	}
+
 	now := a.now()
 	// 提前 2 分钟刷新，避免 1 小时有效的 Installation Token 在请求途中过期。
-	if a.cachedTok != "" && now.Add(2*time.Minute).Before(a.expiresAt) {
-		return a.cachedTok, nil
+	if entry.token != "" && now.Add(2*time.Minute).Before(entry.expiresAt) {
+		return entry.token, nil
 	}
 
 	jwt, err := signAppJWT(a.appID, a.privateKey, now)
 	if err != nil {
 		return "", err
 	}
-	if a.installationID == "" {
-		id, err := a.resolveInstallationID(ctx, g, jwt)
+	if entry.id == "" {
+		id, err := a.resolveInstallationID(ctx, g, jwt, key)
 		if err != nil {
 			return "", err
 		}
-		a.installationID = id
+		entry.id = id
 	}
-	raw, err := g.doWithToken(ctx, http.MethodPost, fmt.Sprintf("app/installations/%s/access_tokens", a.installationID), "application/vnd.github+json", jwt, nil)
+	raw, err := g.doWithToken(ctx, http.MethodPost, fmt.Sprintf("app/installations/%s/access_tokens", entry.id), "application/vnd.github+json", jwt, nil)
 	if err != nil {
-		return "", fmt.Errorf("换取 GitHub App Installation Token 失败: %w", err)
+		return "", fmt.Errorf("换取 GitHub App Installation Token 失败（owner=%q）: %w", key, err)
 	}
 	var resp struct {
 		Token     string    `json:"token"`
@@ -546,12 +594,12 @@ func (a *githubAppAuth) token(ctx context.Context, g *githubClient) (string, err
 	if resp.ExpiresAt.IsZero() {
 		resp.ExpiresAt = now.Add(55 * time.Minute)
 	}
-	a.cachedTok = resp.Token
-	a.expiresAt = resp.ExpiresAt
-	return a.cachedTok, nil
+	entry.token = resp.Token
+	entry.expiresAt = resp.ExpiresAt
+	return entry.token, nil
 }
 
-func (a *githubAppAuth) resolveInstallationID(ctx context.Context, g *githubClient, jwt string) (string, error) {
+func (a *githubAppAuth) resolveInstallationID(ctx context.Context, g *githubClient, jwt, owner string) (string, error) {
 	var all []struct {
 		ID      int64 `json:"id"`
 		Account struct {
@@ -576,7 +624,7 @@ func (a *githubAppAuth) resolveInstallationID(ctx context.Context, g *githubClie
 			break
 		}
 		for _, it := range items {
-			if a.owner != "" && strings.EqualFold(it.Account.Login, a.owner) {
+			if owner != "" && strings.EqualFold(it.Account.Login, owner) {
 				return strconv.FormatInt(it.ID, 10), nil
 			}
 			all = append(all, it)
@@ -585,10 +633,10 @@ func (a *githubAppAuth) resolveInstallationID(ctx context.Context, g *githubClie
 			break
 		}
 	}
-	if a.owner == "" && len(all) == 1 {
+	if owner == "" && len(all) == 1 {
 		return strconv.FormatInt(all[0].ID, 10), nil
 	}
-	return "", fmt.Errorf("未找到匹配的 GitHub App 安装（owner=%q，共 %d 个安装），请检查是否已安装 App 或显式设置 GITHUB_APP_INSTALLATION_ID", a.owner, len(all))
+	return "", fmt.Errorf("未找到匹配的 GitHub App 安装（owner=%q，共 %d 个安装），请检查是否已安装 App 或显式设置 GITHUB_APP_INSTALLATION_ID", owner, len(all))
 }
 
 type githubClient struct {
@@ -603,11 +651,12 @@ func newGitHubClient(cfg Config) *githubClient {
 	var appAuth *githubAppAuth
 	if cfg.GitHubAppID != "" && cfg.GitHubAppPrivateKey != nil {
 		appAuth = &githubAppAuth{
-			appID:          cfg.GitHubAppID,
-			installationID: cfg.GitHubAppInstallationID,
-			owner:          cfg.GitHubOwner,
-			privateKey:     cfg.GitHubAppPrivateKey,
-			now:            time.Now,
+			appID:         cfg.GitHubAppID,
+			fixedInstID:   cfg.GitHubAppInstallationID,
+			defaultOwners: parseOwners(cfg.GitHubOwner),
+			privateKey:    cfg.GitHubAppPrivateKey,
+			now:           time.Now,
+			installs:      make(map[string]*cachedInstall),
 		}
 	}
 	return &githubClient{
@@ -619,19 +668,37 @@ func newGitHubClient(cfg Config) *githubClient {
 	}
 }
 
-func (g *githubClient) authToken(ctx context.Context) (string, error) {
+func ownerFromPath(relPath string) string {
+	trimmed := strings.TrimLeft(relPath, "/")
+	if rest, ok := strings.CutPrefix(trimmed, "repos/"); ok {
+		owner, _, _ := strings.Cut(rest, "/")
+		return owner
+	}
+	return ""
+}
+
+func (g *githubClient) authToken(ctx context.Context, repo string) (string, error) {
 	if g.appAuth != nil {
-		return g.appAuth.token(ctx, g)
+		owner, _, _ := strings.Cut(repo, "/")
+		return g.appAuth.tokenForOwner(ctx, g, owner)
 	}
 	return g.token, nil
 }
 
-func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
-	tok, err := g.authToken(ctx)
-	if err != nil {
-		return nil, err
+func (g *githubClient) doForOwner(ctx context.Context, owner, method, relPath, accept string, payload any) ([]byte, error) {
+	tok := g.token
+	if g.appAuth != nil {
+		var err error
+		tok, err = g.appAuth.tokenForOwner(ctx, g, owner)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return g.doWithToken(ctx, method, relPath, accept, tok, payload)
+}
+
+func (g *githubClient) do(ctx context.Context, method, relPath, accept string, payload any) ([]byte, error) {
+	return g.doForOwner(ctx, ownerFromPath(relPath), method, relPath, accept, payload)
 }
 
 func (g *githubClient) doWithToken(ctx context.Context, method, relPath, accept, token string, payload any) ([]byte, error) {
@@ -693,41 +760,66 @@ func (g *githubClient) listRepos(ctx context.Context, cfg Config) ([]string, err
 		FullName string `json:"full_name"`
 		Archived bool   `json:"archived"`
 	}
-	for page := 1; page <= 20; page++ {
-		var items []repoItem
-		if g.appAuth != nil {
-			raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("installation/repositories?per_page=100&page=%d", page), "application/vnd.github+json", nil)
-			if err != nil {
-				return nil, err
-			}
-			var wrapper struct {
-				Repositories []repoItem `json:"repositories"`
-			}
-			if err := json.Unmarshal(raw, &wrapper); err != nil {
-				return nil, err
-			}
-			items = wrapper.Repositories
-		} else {
-			raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("user/repos?affiliation=owner&per_page=100&page=%d", page), "application/vnd.github+json", nil)
-			if err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(raw, &items); err != nil {
-				return nil, err
-			}
-		}
-		if len(items) == 0 {
-			break
-		}
+	seen := make(map[string]bool)
+	appendItems := func(items []repoItem) {
 		for _, it := range items {
 			if it.Archived || it.FullName == "" {
 				continue
 			}
+			key := strings.ToLower(it.FullName)
+			if seen[key] || cfg.IgnoreRepos[key] {
+				continue
+			}
 			owner, _, _ := strings.Cut(it.FullName, "/")
-			if (cfg.GitHubOwner == "" || strings.EqualFold(owner, cfg.GitHubOwner)) && !cfg.IgnoreRepos[strings.ToLower(it.FullName)] {
+			if ownerMatches(cfg, owner) {
+				seen[key] = true
 				repos = append(repos, it.FullName)
 			}
 		}
+	}
+
+	if g.appAuth != nil {
+		owners := parseOwners(cfg.GitHubOwner)
+		if len(owners) == 0 {
+			owners = []string{""}
+		}
+		for _, targetOwner := range owners {
+			for page := 1; page <= 20; page++ {
+				raw, err := g.doForOwner(ctx, targetOwner, http.MethodGet, fmt.Sprintf("installation/repositories?per_page=100&page=%d", page), "application/vnd.github+json", nil)
+				if err != nil {
+					return nil, err
+				}
+				var wrapper struct {
+					Repositories []repoItem `json:"repositories"`
+				}
+				if err := json.Unmarshal(raw, &wrapper); err != nil {
+					return nil, err
+				}
+				if len(wrapper.Repositories) == 0 {
+					break
+				}
+				appendItems(wrapper.Repositories)
+				if len(wrapper.Repositories) < 100 {
+					break
+				}
+			}
+		}
+		return repos, nil
+	}
+
+	for page := 1; page <= 20; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("user/repos?affiliation=owner&per_page=100&page=%d", page), "application/vnd.github+json", nil)
+		if err != nil {
+			return nil, err
+		}
+		var items []repoItem
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			break
+		}
+		appendItems(items)
 		if len(items) < 100 {
 			break
 		}
@@ -1000,7 +1092,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	displayModel := model
 
 	if cfg.ReviewEngine == "fx" && len(filtered) >= cfg.FXMinDiffChars {
-		tok, err := gh.authToken(ctx)
+		tok, err := gh.authToken(ctx, repo)
 		if err != nil {
 			return "", err
 		}

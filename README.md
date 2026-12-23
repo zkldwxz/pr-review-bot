@@ -78,7 +78,7 @@ GITHUB_OWNER=your-github-username
 | `GITHUB_APP_PRIVATE_KEY_FILE` | 空 | GitHub App `.pem` 私钥文件路径（支持 PKCS#1 / PKCS#8 RSA） |
 | `GITHUB_APP_PRIVATE_KEY` | 空 | 内联 PEM 私钥（换行用 `\n` 转义，二选一） |
 | `GITHUB_TOKEN` | 必填* | PAT 模式令牌（未配置 GitHub App 时必填；建议最小权限：Metadata read + Pull requests read/write） |
-| `GITHUB_OWNER` | 必填* | 扫描该账号名下所有未归档仓库（或用 `ALLOWED_REPOS` / `GITHUB_APP_INSTALLATION_ID` 指定） |
+| `GITHUB_OWNER` | 必填* | 扫描账号名下所有未归档仓库，支持逗号分隔多个账号/Org（如 `my-org,my-user`） |
 | `ALLOWED_REPOS` | 空 | 逗号分隔白名单；非空时优先于 `GITHUB_OWNER` |
 | `IGNORE_REPOS` | 空 | 逗号分隔黑名单 |
 | `REVIEW_API_BASE` | 必填 | OpenAI 兼容网关基地址，如 `https://api.example.com/v1` |

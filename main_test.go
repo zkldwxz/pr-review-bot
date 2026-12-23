@@ -81,7 +81,7 @@ func (f *fakeGitHub) createPRReview(_ context.Context, _ string, _ int, req pull
 	f.reviews = append(f.reviews, req)
 	return "review:1", nil
 }
-func (f *fakeGitHub) authToken(context.Context) (string, error) {
+func (f *fakeGitHub) authToken(context.Context, string) (string, error) {
 	return "test-token", nil
 }
 
@@ -477,5 +477,65 @@ func TestGetPRDiffFromFilesEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(filtered, "+new") || strings.Contains(filtered, "junk") {
 		t.Fatalf("unexpected filtered diff: %q", filtered)
+	}
+}
+
+func TestGitHubAppMultiOwnerIsolation(t *testing.T) {
+	key, _, _ := generateTestRSAKey(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+			_, _ = w.Write([]byte(`[{"id":10,"account":{"login":"my-org"}},{"id":20,"account":{"login":"my-user"}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/10/access_tokens":
+			_, _ = w.Write([]byte(`{"token":"ghs_org","expires_at":"2030-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/20/access_tokens":
+			_, _ = w.Write([]byte(`{"token":"ghs_user","expires_at":"2030-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories":
+			if auth == "ghs_org" {
+				_, _ = w.Write([]byte(`{"repositories":[{"full_name":"my-org/priv","archived":false}]}`))
+			} else if auth == "ghs_user" {
+				_, _ = w.Write([]byte(`{"repositories":[{"full_name":"my-user/pub","archived":false}]}`))
+			} else {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/my-org/priv/pulls/1":
+			if auth != "ghs_org" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"number":1,"state":"open"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/my-user/pub/pulls/2":
+			if auth != "ghs_user" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"number":2,"state":"open"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	cfg.GitHubToken = ""
+	cfg.GitHubOwner = "my-org,my-user"
+	cfg.GitHubAppID = "123456"
+	cfg.GitHubAppPrivateKey = key
+	cfg.GitHubAPIBase = srv.URL
+
+	gh := newGitHubClient(cfg)
+	repos, err := gh.listRepos(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("multi-owner listRepos failed: %v", err)
+	}
+	if len(repos) != 2 || repos[0] != "my-org/priv" || repos[1] != "my-user/pub" {
+		t.Fatalf("unexpected repos: %v", repos)
+	}
+	if _, err := gh.getPR(t.Context(), "my-org/priv", 1); err != nil {
+		t.Fatalf("org getPR failed: %v", err)
+	}
+	if _, err := gh.getPR(t.Context(), "my-user/pub", 2); err != nil {
+		t.Fatalf("user getPR failed: %v", err)
 	}
 }
