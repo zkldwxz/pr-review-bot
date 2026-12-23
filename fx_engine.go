@@ -326,10 +326,11 @@ func runFXReview(
 		"--model", model,
 		"--permission-mode", "auto",
 		"--timeout", strconv.Itoa(60),
-		"--", prompt,
 	)
 	cmd.Dir = repoDir
 	cmd.Env = fxChildEnv(homeDir, fxHome, tmpDir, cfg.LLMAPIKey)
+	// 通过 stdin 传入 prompt，避免大 diff 触及 Linux 单参数 ARG_MAX（128KB）限制。
+	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -345,9 +346,9 @@ func runFXReview(
 		}
 		if runErr != nil {
 			if ctxErr := fxCtx.Err(); ctxErr != nil {
-				return nil, meta, fmt.Errorf("fx 执行超时/取消(%v): %w; %s", ctxErr, runErr, errTail)
+				return nil, meta, fmt.Errorf("fx 执行超时/取消(%v): %w; %v; %s", ctxErr, runErr, parseErr, errTail)
 			}
-			return nil, meta, fmt.Errorf("fx 执行失败: %w; %s", runErr, errTail)
+			return nil, meta, fmt.Errorf("fx 执行失败: %w; %v; %s", runErr, parseErr, errTail)
 		}
 		return nil, meta, fmt.Errorf("%w; stderr=%s", parseErr, errTail)
 	}
