@@ -217,10 +217,7 @@ func unlockAndRemoveAll(dir string) {
 }
 
 func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, truncated bool, maxDiffChars int, diffFile, diffText, repoRules string) string {
-	body := strings.TrimSpace(pr.Body)
-	if len(body) > 2000 {
-		body = body[:2000]
-	}
+	body := truncateUTF8(strings.TrimSpace(pr.Body), 2000)
 	if body == "" {
 		body = "（无）"
 	}

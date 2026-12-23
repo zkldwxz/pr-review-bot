@@ -153,3 +153,14 @@ func TestGetRepoRulesGracefulOn403(t *testing.T) {
 		t.Fatalf("expected empty fallback on 403, got rules=%q loaded=%v", rules, loaded)
 	}
 }
+
+func TestTruncateUTF8PreservesRunes(t *testing.T) {
+	s := strings.Repeat("中", 10) // 30 bytes
+	got := truncateUTF8(s, 11)
+	if len(got) != 9 || got != "中中中" {
+		t.Fatalf("unexpected truncateUTF8 result: %q (len=%d)", got, len(got))
+	}
+	if !strings.HasPrefix(truncateUTF8("abc", 10), "abc") {
+		t.Fatal("short string must remain unchanged")
+	}
+}

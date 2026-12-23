@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -400,13 +401,28 @@ func (g *githubClient) getRepoRules(ctx context.Context, repo, ref string) (stri
 		}
 		remain := maxTotal - used
 		if len(text) > remain {
-			text = text[:remain] + "\n...（规则过长已截断）"
+			text = truncateUTF8(text, remain) + "\n...（规则过长已截断）"
 		}
 		sections = append(sections, fmt.Sprintf("### %s\n%s", p, text))
 		loaded = append(loaded, p)
 		used += len(text)
 	}
 	return strings.Join(sections, "\n\n"), loaded
+}
+
+// truncateUTF8 按字节上限安全截断字符串，保证不劈断多字节 UTF-8 字符（避免 fx 报 InvalidPromptText）。
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (g *githubClient) createPRReview(ctx context.Context, repo string, number int, req pullReviewRequest) (string, error) {

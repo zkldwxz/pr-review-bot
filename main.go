@@ -981,7 +981,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 
 	truncated := false
 	if len(filtered) > cfg.LLMMaxDiffChars {
-		filtered = filtered[:cfg.LLMMaxDiffChars]
+		filtered = truncateUTF8(filtered, cfg.LLMMaxDiffChars)
 		truncated = true
 	}
 	ann := annotateDiff(filtered)
@@ -1015,10 +1015,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		logLine("%s#%d@%s fx 审查统计：model=%s steps=%d tools=%d in=%d(cache=%d) out=%d wall=%ds findings=%d",
 			repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, meta.Steps, meta.ToolCalls, meta.InputTokens, meta.CacheReadTokens, meta.OutputTokens, meta.WallSeconds, len(findings))
 	} else {
-		body := pr.Body
-		if len(body) > 2000 {
-			body = body[:2000]
-		}
+		body := truncateUTF8(pr.Body, 2000)
 		parts := []string{
 			fmt.Sprintf("仓库：%s#%d", repo, pr.Number),
 			fmt.Sprintf("PR 标题：%s", pr.Title),
