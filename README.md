@@ -5,7 +5,8 @@
 - **纯 Go 标准库 + `FROM scratch` 镜像**：零外部依赖、无 shell、无包管理器，编译后静态二进制运行在极小只读容器内（内存上限 64MB）。
 - **主动轮询模式**：无需开放公网端口或配置 Webhook，覆盖个人账号下全部未归档私有/公开仓库，不侵入任何业务仓库。
 - **OpenAI 兼容接口**：直接对接 CLIProxyAPI、new-api、LiteLLM、vLLM 等任意 `/v1/chat/completions` 网关。
-- **低噪音与幂等**：自动过滤锁文件与生成物；按 `(repo#pr, head_sha)` 去重；原地更新同一条带 `<!-- pr-review-bot -->` 标记的评论；首次启动默认只建基线不刷存量 PR。
+- **高信噪比 Devin 风行内评论**：借鉴高星审查规范（严格误报黑名单 + 仓库 `REVIEW.md`/`AGENTS.md` 自动读取 + 二次复核去误报），顶层只留 1 行汇总，问题通过 GitHub Pull Request Review API 精准锚定到代码行，附 `<details>` 折叠详情与可选 `suggestion` 块；0 问题只输出短句绝不凑字数。
+- **低噪音与幂等**：自动过滤锁文件与生成物；按 `(repo#pr, head_sha)` 去重；0 问题原地更新同一条带 `<!-- pr-review-bot -->` 标记的评论；首次启动默认只建基线不刷存量 PR。
 - **默认安全加固**：拒绝 fork PR、忽略草稿 PR、非 root（`10001:10001`）、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、状态文件 `0600` 原子写入。
 
 ## 快速启动（Docker Compose）
@@ -33,7 +34,7 @@ docker compose run --rm pr-review-bot --review-pr owner/repo#123 --model model-d
 
 1. 在 GitHub `Settings → Developer settings → GitHub Apps → New GitHub App` 创建应用：
    - 取消勾选 `Webhook → Active`（本工具为轮询模式，无需公网地址）。
-   - 最小仓库权限：`Metadata: Read-only`、`Pull requests: Read and write`。
+   - 最小仓库权限：`Metadata: Read-only`、`Pull requests: Read and write`；若希望自动读取目标仓库的 `REVIEW.md` / `AGENTS.md` / `CLAUDE.md`，再额外勾选 `Contents: Read-only`。
 2. 记录 `App ID`，点击 `Generate a private key` 下载 `.pem` 私钥（权限设为 `0600`，建议 `chown 10001:10001`）。
 3. 在 `Install App` 中将该应用安装到你的账号（全部仓库或指定仓库）。
 4. 将 `.pem` 只读挂载进容器（例如在 `compose.yaml` 增加 `- ./github-app.pem:/run/secrets/github-app.pem:ro`），并在 `.env` 中配置：
@@ -69,6 +70,10 @@ GITHUB_OWNER=your-github-username
 | `REVIEW_API_KEY` | 必填 | 网关 API Key |
 | `REVIEW_MODEL` | `gpt-4o-mini` | 默认快模型（小 diff） |
 | `REVIEW_MODEL_DEEP` | 同 `REVIEW_MODEL` | 深审模型（过滤后 diff ≥ `REVIEW_DEEP_THRESHOLD` 时切换） |
+| `REVIEW_VERIFY_PASS` | `true` | 是否开启二次复核去误报（仅初审发现问题时触发） |
+| `REVIEW_VERIFY_MODEL` | 同 `REVIEW_MODEL_DEEP` | 二次复核模型 |
+| `REVIEW_LOAD_REPO_RULES` | `true` | 自动读取目标仓库 base 分支的 `REVIEW.md` / `.github/REVIEW.md` / `AGENTS.md` / `CLAUDE.md` |
+| `REVIEW_MAX_FINDINGS` | `6` | 单个 PR 最多发表的问题数 |
 | `REVIEW_FALLBACK_MODEL` | 空 | 可选备选模型（主模型报错时回落一次） |
 | `REVIEW_SEND_SAMPLING_PARAMS` | `false` | 是否发送 `temperature`/`max_tokens`（部分推理模型/网关拒绝） |
 | `POLL_INTERVAL_SECONDS` | `60` | 轮询间隔（最小 15 秒） |

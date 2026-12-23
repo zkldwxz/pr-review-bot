@@ -3,7 +3,7 @@ FROM golang:1.27-alpine AS builder
 RUN apk add --no-cache ca-certificates
 
 WORKDIR /src
-COPY go.mod main.go ./
+COPY go.mod *.go ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pr-review-bot .
 
 FROM scratch

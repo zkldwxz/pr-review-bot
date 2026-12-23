@@ -47,7 +47,10 @@ type fakeGitHub struct {
 	repos    []string
 	prs      map[string][]PR
 	diffs    map[string]string
+	rules    string
+	loaded   []string
 	comments []string
+	reviews  []pullReviewRequest
 }
 
 func (f *fakeGitHub) listRepos(context.Context, Config) ([]string, error) {
@@ -67,9 +70,16 @@ func (f *fakeGitHub) getPR(_ context.Context, repo string, number int) (PR, erro
 func (f *fakeGitHub) getPRDiff(_ context.Context, repo string, number int) (string, error) {
 	return f.diffs[repo], nil
 }
+func (f *fakeGitHub) getRepoRules(_ context.Context, _, _ string) (string, []string) {
+	return f.rules, f.loaded
+}
 func (f *fakeGitHub) upsertPRComment(_ context.Context, _ string, _ int, body string) (string, error) {
 	f.comments = append(f.comments, body)
 	return "created", nil
+}
+func (f *fakeGitHub) createPRReview(_ context.Context, _ string, _ int, req pullReviewRequest) (string, error) {
+	f.reviews = append(f.reviews, req)
+	return "review:1", nil
 }
 
 func makePR(number int, sha, repo, headRepo string, draft bool) PR {
@@ -131,12 +141,12 @@ func TestFirstBootSeedsBaselineAndDedupes(t *testing.T) {
 		diffs: map[string]string{"demo/app": "diff --git a/a.go b/a.go\n+x := 1\n"},
 	}
 	calls := 0
-	llm := func(_ context.Context, _ Config, model, _ string) (string, error) {
+	llm := func(_ context.Context, _ Config, model, _, _ string) (string, error) {
 		calls++
 		if model != "fast-model" {
 			t.Fatalf("expected fast-model, got %s", model)
 		}
-		return "未发现明显问题", nil
+		return `{"findings":[]}`, nil
 	}
 	reviewed := map[string]string{}
 	n, err := pollOnce(t.Context(), cfg, gh, reviewed, true, llm)
@@ -163,21 +173,26 @@ func TestFallbackAndStatePerms(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	cfg := testConfig(statePath)
 	cfg.LLMModelFallback = "backup-model"
+	cfg.LLMModelVerify = "verify-model"
+	cfg.ReviewVerifyPass = true
 	gh := &fakeGitHub{
 		repos: []string{"demo/app"},
 		prs:   map[string][]PR{"demo/app": {makePR(2, "abc1234", "demo/app", "demo/app", false)}},
-		diffs: map[string]string{"demo/app": "diff --git a/a.go b/a.go\n+ok\n"},
+		diffs: map[string]string{"demo/app": "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+ok\n"},
 	}
 	var seen []string
-	used, err := reviewPR(t.Context(), cfg, gh, "demo/app", gh.prs["demo/app"][0], "", false, func(_ context.Context, _ Config, model, _ string) (string, error) {
+	used, err := reviewPR(t.Context(), cfg, gh, "demo/app", gh.prs["demo/app"][0], "", false, func(_ context.Context, _ Config, model, sysPrompt, _ string) (string, error) {
 		seen = append(seen, model)
+		if sysPrompt == verifierSystemPrompt {
+			return `{"results":[{"index":0,"keep":true,"reason":"ok"}]}`, nil
+		}
 		if model == "fast-model" {
 			return "", errors.New("primary down")
 		}
-		return "备用通过", nil
+		return `{"findings":[{"severity":"bug","path":"a.go","line":1,"title":"有问题","summary":"需要修复"}]}`, nil
 	})
-	if err != nil || used != "backup-model" || len(seen) != 2 {
-		t.Fatalf("fallback failed: used=%s seen=%v err=%v", used, seen, err)
+	if err != nil || used != "backup-model" || len(seen) != 3 || len(gh.reviews) != 1 || len(gh.reviews[0].Comments) != 1 {
+		t.Fatalf("fallback+verify failed: used=%s seen=%v reviews=%+v err=%v", used, seen, gh.reviews, err)
 	}
 	if err := saveState(statePath, map[string]string{"demo/app#2": "abc1234"}); err != nil {
 		t.Fatal(err)
@@ -206,7 +221,7 @@ func TestCallOpenAICompatibleOmitsSamplingParamsAndSetsUA(t *testing.T) {
 	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
 	cfg.LLMAPIBase = srv.URL
 	cfg.LLMSendSampling = false
-	out, err := callOpenAICompatible(t.Context(), cfg, "fast-model", "diff")
+	out, err := callOpenAICompatible(t.Context(), cfg, "fast-model", "sys", "diff")
 	if err != nil || out != "未发现明显问题" {
 		t.Fatalf("unexpected llm result: out=%q err=%v", out, err)
 	}

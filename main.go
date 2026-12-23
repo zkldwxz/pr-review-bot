@@ -32,14 +32,30 @@ import (
 
 const commentMarker = "<!-- pr-review-bot -->"
 
-const defaultSystemPrompt = `你是一名严谨的高级代码审查工程师，用简体中文输出结论。
-只关注真实问题：逻辑 Bug、边界条件、安全漏洞、并发/竞态、资源泄漏、破坏性回归、错误吞没或与 CI/部署不兼容之处。
-不要挑剔纯格式、命名偏好、注释风格等无关紧要的细节。
+const defaultSystemPrompt = `你是一名极其克制的资深代码审查工程师，用简体中文输出高信噪比结论。
 
-输出格式要求：
-1. 若未发现需要修改的实质性问题，第一行写：` + "`未发现明显问题`" + `，并简短说明检查范围即可。
-2. 若发现问题，按严重度（🔴 严重 / 🟡 一般）逐条列出：文件路径、行号或位置、具体触发场景、影响与修复建议。
-3. 保持精炼直接，不复述整个 diff。`
+【准入标准 — 只报以下真实问题】
+1. 编译/语法/类型/运行必挂错误（缺失导入、未定义引用、确定性 nil/空指针解引用、越界）。
+2. 确定性逻辑 Bug、边界条件错位、并发竞态/死锁、资源泄漏、静默吞错导致故障被掩盖。
+3. 安全漏洞（注入、越权、SSRF、硬编码凭据、敏感信息泄露/日志回显）。
+4. 明确的 CI/部署/容器配置回归或接口契约破坏。
+5. 明确违反仓库 REVIEW.md / AGENTS.md / CLAUDE.md 的条款（必须在 rule_quote 引用规则原文）。
+
+【误报黑名单 — 绝对不要报】
+- 历史遗留问题（除非本次 diff 放大了它）。
+- 看起来可疑但实际上已正确处理的代码。
+- 纯格式、缩进、个人命名偏好、无害注释或文档润色建议。
+- linter / formatter 已能自动捕获的问题。
+- 没有具体触发路径的"理论可能"猜测，或依赖 diff 之外看不到的上下文臆测。
+- 代码中已通过注释/ignore 明确抑制的问题。
+- 不要凑字数：禁止输出"仅供参考""非阻塞性观察""说明：语法正确"等废话。
+
+【行号与输出格式】
+- diff 的右侧新增行和上下文行已标注 [L行号]；path 使用仓库相对路径，line 与可选 start_line 必须严格取自 [L行号]（不要填 [DEL] 行号）。
+- suggestion 仅在改动 <=5 行、单文件自包含且直接完整修复问题时填写替换代码，否则留空。
+- 严格只输出合法 JSON 对象，不要附加任何说明文字或 Markdown 围栏：
+{"findings":[{"severity":"bug","path":"a/b.go","start_line":10,"line":12,"title":"18字内直击问题","summary":"1-2句核心结论与影响","details":"根因分析（可空）","example":"具体触发场景（可空）","fix":"修复建议（可空）","rule_quote":"命中规则原文（可空）","suggestion":""}]}
+- 若未发现满足准入标准的问题，只输出：{"findings":[]}`
 
 var skipBasenames = map[string]bool{
 	"package-lock.json": true,
@@ -83,17 +99,21 @@ type Config struct {
 	MaxReviewsPerPoll       int
 	StatePath               string
 
-	LLMAPIBase       string
-	LLMAPIKey        string
-	LLMModelFast     string
-	LLMModelDeep     string
-	LLMModelFallback string
-	LLMDeepThreshold int
-	LLMMaxDiffChars  int
-	LLMSendSampling  bool
-	LLMTimeout       time.Duration
-	UserAgent        string
-	SystemPrompt     string
+	LLMAPIBase        string
+	LLMAPIKey         string
+	LLMModelFast      string
+	LLMModelDeep      string
+	LLMModelVerify    string
+	LLMModelFallback  string
+	LLMDeepThreshold  int
+	LLMMaxDiffChars   int
+	LLMSendSampling   bool
+	LLMTimeout        time.Duration
+	ReviewVerifyPass  bool
+	LoadRepoRules     bool
+	ReviewMaxFindings int
+	UserAgent         string
+	SystemPrompt      string
 }
 
 // PR 表示 GitHub REST API 返回的精简 Pull Request 视图。
@@ -110,6 +130,7 @@ type PR struct {
 		} `json:"repo"`
 	} `json:"head"`
 	Base struct {
+		Ref  string `json:"ref"`
 		Repo *struct {
 			FullName string `json:"full_name"`
 		} `json:"repo"`
@@ -207,17 +228,24 @@ func loadConfig() (Config, error) {
 		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
 		LLMModelFast:     envOr("REVIEW_MODEL", "gpt-4o-mini"),
 		LLMModelDeep:     strings.TrimSpace(os.Getenv("REVIEW_MODEL_DEEP")),
+		LLMModelVerify:   strings.TrimSpace(os.Getenv("REVIEW_VERIFY_MODEL")),
 		LLMModelFallback: strings.TrimSpace(os.Getenv("REVIEW_FALLBACK_MODEL")),
 		LLMDeepThreshold: parseIntEnv("REVIEW_DEEP_THRESHOLD", 8000, 1000),
 		LLMMaxDiffChars:  parseIntEnv("REVIEW_MAX_DIFF_CHARS", 60000, 2000),
 		// 部分 OpenAI 兼容网关/推理模型拒绝 temperature 与 max_tokens，默认不发。
-		LLMSendSampling: parseBool(os.Getenv("REVIEW_SEND_SAMPLING_PARAMS"), false),
-		LLMTimeout:      time.Duration(parseIntEnv("REVIEW_TIMEOUT_SECONDS", 120, 15)) * time.Second,
-		UserAgent:       envOr("USER_AGENT", "pr-review-bot/1.0"),
-		SystemPrompt:    envOr("REVIEW_SYSTEM_PROMPT", defaultSystemPrompt),
+		LLMSendSampling:   parseBool(os.Getenv("REVIEW_SEND_SAMPLING_PARAMS"), false),
+		LLMTimeout:        time.Duration(parseIntEnv("REVIEW_TIMEOUT_SECONDS", 120, 15)) * time.Second,
+		ReviewVerifyPass:  parseBool(os.Getenv("REVIEW_VERIFY_PASS"), true),
+		LoadRepoRules:     parseBool(os.Getenv("REVIEW_LOAD_REPO_RULES"), true),
+		ReviewMaxFindings: parseIntEnv("REVIEW_MAX_FINDINGS", 6, 1),
+		UserAgent:         envOr("USER_AGENT", "pr-review-bot/1.0"),
+		SystemPrompt:      envOr("REVIEW_SYSTEM_PROMPT", defaultSystemPrompt),
 	}
 	if cfg.LLMModelDeep == "" {
 		cfg.LLMModelDeep = cfg.LLMModelFast
+	}
+	if cfg.LLMModelVerify == "" {
+		cfg.LLMModelVerify = cfg.LLMModelDeep
 	}
 	if p := strings.TrimSpace(os.Getenv("REVIEW_SYSTEM_PROMPT_FILE")); p != "" {
 		b, err := os.ReadFile(p)
@@ -428,7 +456,9 @@ type ghBackend interface {
 	listOpenPRs(ctx context.Context, repo string) ([]PR, error)
 	getPR(ctx context.Context, repo string, number int) (PR, error)
 	getPRDiff(ctx context.Context, repo string, number int) (string, error)
+	getRepoRules(ctx context.Context, repo, ref string) (string, []string)
 	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
+	createPRReview(ctx context.Context, repo string, number int, req pullReviewRequest) (string, error)
 }
 
 // githubAppAuth 使用纯标准库生成 RS256 JWT 并缓存/自动刷新 Installation Token。
@@ -796,13 +826,13 @@ func (g *githubClient) upsertPRComment(ctx context.Context, repo string, number 
 	return "created", nil
 }
 
-type llmFunc func(ctx context.Context, cfg Config, model, userPrompt string) (string, error)
+type llmFunc func(ctx context.Context, cfg Config, model, systemPrompt, userPrompt string) (string, error)
 
-func callOpenAICompatible(ctx context.Context, cfg Config, model, userPrompt string) (string, error) {
+func callOpenAICompatible(ctx context.Context, cfg Config, model, systemPrompt, userPrompt string) (string, error) {
 	reqBody := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
-			{"role": "system", "content": cfg.SystemPrompt},
+			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
 	}
@@ -862,22 +892,57 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-func buildCommentBody(model, sha, reviewText string, keptCount, skippedCount int, truncated bool, maxDiffChars int) string {
-	meta := fmt.Sprintf("commit `%s` · 已审查 %d 个文件", shortSHA(sha), keptCount)
-	if skippedCount > 0 {
-		meta += fmt.Sprintf("，忽略 %d 个锁文件/生成物", skippedCount)
-	}
-	if truncated {
-		meta += fmt.Sprintf("，diff 截断至 %d 字符", maxDiffChars)
-	}
-	return fmt.Sprintf("%s\n### AI 代码审查（`%s`）\n\n%s\n\n<sub>%s</sub>", commentMarker, model, reviewText, meta)
-}
-
 func limitList(items []string, limit int) []string {
 	if len(items) > limit {
 		return items[:limit]
 	}
 	return items
+}
+
+func runPass1(ctx context.Context, cfg Config, repo string, prNumber int, model, prompt string, llm llmFunc) (usedModel string, findings []reviewFinding, err error) {
+	raw, err := llm(ctx, cfg, model, cfg.SystemPrompt, prompt)
+	if err == nil {
+		findings, err = parseFindingsJSON(raw)
+	}
+	if err != nil {
+		if cfg.LLMModelFallback == "" || cfg.LLMModelFallback == model {
+			return model, nil, err
+		}
+		logLine("%s#%d 主模型 %s 失败，尝试备选 %s: %v", repo, prNumber, model, cfg.LLMModelFallback, err)
+		model = cfg.LLMModelFallback
+		raw, err = llm(ctx, cfg, model, cfg.SystemPrompt, prompt)
+		if err != nil {
+			return model, nil, err
+		}
+		findings, err = parseFindingsJSON(raw)
+		if err != nil {
+			return model, nil, err
+		}
+	}
+	return model, findings, nil
+}
+
+func buildVerifyPrompt(basePrompt string, candidates []reviewFinding) (string, error) {
+	items := make([]map[string]any, 0, len(candidates))
+	for i, f := range candidates {
+		items = append(items, map[string]any{
+			"index":      i,
+			"severity":   f.Severity,
+			"path":       f.Path,
+			"start_line": f.StartLine,
+			"line":       f.Line,
+			"title":      f.Title,
+			"summary":    f.Summary,
+			"details":    f.Details,
+			"example":    f.Example,
+			"rule_quote": f.RuleQuote,
+		})
+	}
+	b, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return basePrompt + "\n\n【待复核的初审候选问题（请逐条核查是否为误报）】\n```json\n" + string(b) + "\n```", nil
 }
 
 func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, modelOverride string, dryRun bool, llm llmFunc) (string, error) {
@@ -887,7 +952,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	}
 	filtered, keptFiles, skippedFiles := filterDiff(rawDiff)
 	if strings.TrimSpace(filtered) == "" {
-		note := fmt.Sprintf("%s\n### AI 代码审查\n\n本次 PR 仅包含锁文件/生成物或资源文件（忽略 %d 个文件），无需代码审查。\n\n<sub>commit `%s`</sub>",
+		note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次 PR 仅包含锁文件/生成物或资源文件（忽略 %d 个文件），无需代码审查。\n\n<sub>commit `%s`</sub>",
 			commentMarker, len(skippedFiles), shortSHA(pr.Head.SHA))
 		if dryRun {
 			fmt.Println(note)
@@ -901,6 +966,13 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	if len(filtered) > cfg.LLMMaxDiffChars {
 		filtered = filtered[:cfg.LLMMaxDiffChars]
 		truncated = true
+	}
+	ann := annotateDiff(filtered)
+
+	var repoRules string
+	var loadedRules []string
+	if cfg.LoadRepoRules {
+		repoRules, loadedRules = gh.getRepoRules(ctx, repo, pr.Base.Ref)
 	}
 
 	model := selectModel(cfg, len(filtered), modelOverride)
@@ -917,6 +989,9 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	} else {
 		parts = append(parts, "PR 描述：（无）")
 	}
+	if repoRules != "" {
+		parts = append(parts, "【仓库审查规则（来自 base 分支，必须遵守）】\n"+repoRules)
+	}
 	parts = append(parts, fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")))
 	if len(skippedFiles) > 0 {
 		parts = append(parts, fmt.Sprintf("已忽略锁文件/生成物（%d）：%s", len(skippedFiles), strings.Join(limitList(skippedFiles, 20), ", ")))
@@ -924,33 +999,61 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	if truncated {
 		parts = append(parts, fmt.Sprintf("注意：diff 超过 %d 字符已截断，请仅基于可见部分给出结论。", cfg.LLMMaxDiffChars))
 	}
-	parts = append(parts, "\n```diff\n"+filtered+"\n```")
+	parts = append(parts, "```diff\n"+ann.Text+"\n```")
 	prompt := strings.Join(parts, "\n\n")
 
-	reviewText, err := llm(ctx, cfg, model, prompt)
-	if err != nil {
-		if cfg.LLMModelFallback == "" || cfg.LLMModelFallback == model {
-			return "", err
-		}
-		logLine("%s#%d 主模型 %s 失败，尝试备选 %s: %v", repo, pr.Number, model, cfg.LLMModelFallback, err)
-		model = cfg.LLMModelFallback
-		reviewText, err = llm(ctx, cfg, model, prompt)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	comment := buildCommentBody(model, pr.Head.SHA, reviewText, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars)
-	if dryRun {
-		fmt.Println(comment)
-		return model, nil
-	}
-	action, err := gh.upsertPRComment(ctx, repo, pr.Number, comment)
+	usedModel, findings, err := runPass1(ctx, cfg, repo, pr.Number, model, prompt, llm)
 	if err != nil {
 		return "", err
 	}
-	logLine("%s#%d@%s 审查完成（%s, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), model, action)
-	return model, nil
+	rawCount := len(findings)
+	verifyModel := ""
+	if len(findings) > 0 && cfg.ReviewVerifyPass {
+		verifyModel = cfg.LLMModelVerify
+		if verifyModel == "" {
+			verifyModel = usedModel
+		}
+		vPrompt, err := buildVerifyPrompt(prompt, findings)
+		if err != nil {
+			logLine("%s#%d 构造复核 prompt 失败，保留初审结果: %v", repo, pr.Number, err)
+			verifyModel = ""
+		} else if vRaw, err := llm(ctx, cfg, verifyModel, verifierSystemPrompt, vPrompt); err != nil {
+			logLine("%s#%d 二次复核(%s)失败，保留初审结果: %v", repo, pr.Number, verifyModel, err)
+			verifyModel = ""
+		} else if verified, err := parseVerifyJSON(vRaw, findings); err != nil {
+			logLine("%s#%d 二次复核 JSON 解析失败，保留初审结果: %v", repo, pr.Number, err)
+			verifyModel = ""
+		} else {
+			findings = verified
+		}
+	}
+	findings = sortAndCapFindings(findings, cfg.ReviewMaxFindings)
+
+	if len(findings) == 0 {
+		note := buildCleanCommentBody(usedModel, pr.Head.SHA, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars, loadedRules)
+		if dryRun {
+			fmt.Println(note)
+			return usedModel, nil
+		}
+		action, err := gh.upsertPRComment(ctx, repo, pr.Number, note)
+		if err != nil {
+			return "", err
+		}
+		logLine("%s#%d@%s 审查完成（%s, clean %d->0, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, rawCount, action)
+		return usedModel, nil
+	}
+
+	req := buildReviewPayload(pr.Head.SHA, findings, ann.ValidRightLines, len(keptFiles), len(skippedFiles), rawCount, truncated, cfg.LLMMaxDiffChars, usedModel, verifyModel, loadedRules)
+	if dryRun {
+		fmt.Println(formatDryRunReview(req))
+		return usedModel, nil
+	}
+	action, err := gh.createPRReview(ctx, repo, pr.Number, req)
+	if err != nil {
+		return "", err
+	}
+	logLine("%s#%d@%s 审查完成（%s, %d->%d, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), usedModel, rawCount, len(findings), action)
+	return usedModel, nil
 }
 
 func pollOnce(ctx context.Context, cfg Config, gh ghBackend, reviewed map[string]string, firstBoot bool, llm llmFunc) (int, error) {
