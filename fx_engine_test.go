@@ -141,7 +141,7 @@ echo '{"exit_code":0,"steps":3,"tool_calls":[{}],"usage":{"input_tokens":500,"ou
 	ann := annotateDiff("diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+package main\n")
 
 	t.Setenv("GITHUB_TOKEN", "should-not-leak")
-	findings, meta, err := runFXReview(t.Context(), cfg, "", "demo/app", pr, "deep-model", ann, []string{"a.go"}, nil, false, "")
+	findings, meta, err := runFXReview(t.Context(), cfg, "", "demo/app", pr, "deep-model", ann, []string{"a.go"}, nil, false, "", reviewScope{})
 	if err != nil {
 		t.Fatalf("runFXReview failed: %v", err)
 	}
@@ -171,6 +171,47 @@ func TestFXSettingsJSONMaxAgentSteps(t *testing.T) {
 	}
 	if got := parsed["max_agent_steps"]; got != float64(20) {
 		t.Fatalf("expected max_agent_steps=20, got %#v", got)
+	}
+	if got := parsed["context"]; got != false {
+		t.Fatalf("expected context=false to prevent duplicate AGENTS.md loading, got %#v", got)
+	}
+	tp, ok := parsed["tool_placement"].(map[string]any)
+	if !ok || tp["edit_file"] != "on_demand" || tp["write_file"] != "on_demand" || tp["web_fetch"] != "on_demand" {
+		t.Fatalf("unexpected tool_placement: %#v", parsed["tool_placement"])
+	}
+}
+
+func TestBuildFXReviewPromptBudgetInlineAndIncremental(t *testing.T) {
+	pr := makePR(9, "head9999", "demo/app", "demo/app", false)
+	medDiff := strings.Repeat("[L1] +x := 1\n", 4000) // ~52KB, above old 24KB limit but below 80KB
+
+	fullPrompt := buildFXReviewPrompt("demo/app", pr, []string{"a.go"}, nil, false, 60000, 28, "", medDiff, "rule1", reviewScope{})
+	if !strings.Contains(fullPrompt, "目标 3–5 个回合") || !strings.Contains(fullPrompt, "硬上限 28 回合") {
+		t.Fatalf("expected tight 3-5 turn target even with high ceiling, got: %s", fullPrompt[:400])
+	}
+	if strings.Contains(fullPrompt, "24 步") {
+		t.Fatalf("must not relax target to 24 steps: %s", fullPrompt[:400])
+	}
+	if !strings.Contains(fullPrompt, "```diff\n"+medDiff[:64]) || strings.Contains(fullPrompt, "保存到 `") {
+		t.Fatalf("expected 52KB diff inlined directly instead of pr.diff file")
+	}
+
+	incPrompt := buildFXReviewPrompt("demo/app", pr, []string{"a.go"}, nil, false, 60000, 12, "", "[L2] +ok\n", "", reviewScope{
+		Incremental:   true,
+		PrevSHA:       "prev1111",
+		PriorFindings: "- `a.go:10` 🔴 **旧空指针** — 需要判空",
+		FullFileCount: 12,
+	})
+	for _, want := range []string{"目标 2–3 个回合", "prev111..head999", "上轮审查指出的问题", "旧空指针", "共 12 个文件"} {
+		if !strings.Contains(incPrompt, want) {
+			t.Fatalf("incremental prompt missing %q", want)
+		}
+	}
+
+	hugeDiff := strings.Repeat("a", fxInlineDiffMaxBytes+100)
+	spilledPrompt := buildFXReviewPrompt("demo/app", pr, []string{"a.go"}, nil, false, 100000, 12, "/tmp/pr.diff", hugeDiff, "", reviewScope{})
+	if !strings.Contains(spilledPrompt, "/tmp/pr.diff") {
+		t.Fatalf("expected oversized diff to reference pr.diff path")
 	}
 }
 
@@ -227,7 +268,7 @@ echo '{"exit_code":0,"steps":18,"tool_calls":[{}],"usage":{"input_tokens":500,"o
 	}
 	pr := makePR(8, "abc1234", "demo/app", "demo/app", false)
 	pr.Base.Ref = "main"
-	if _, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "", false, mockLLM); err != nil {
+	if _, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "", "", false, mockLLM); err != nil {
 		t.Fatalf("reviewPR failed: %v", err)
 	}
 	if repairCalls != 1 || len(gh.reviews) != 1 || len(gh.reviews[0].Comments) != 1 {

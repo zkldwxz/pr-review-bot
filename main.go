@@ -116,6 +116,7 @@ type Config struct {
 	LLMSendSampling   bool
 	LLMTimeout        time.Duration
 	ReviewVerifyPass  bool
+	IncrementalReview bool
 	LoadRepoRules     bool
 	ReviewMaxFindings int
 	UserAgent         string
@@ -227,7 +228,7 @@ func loadConfig() (Config, error) {
 		AllowForks:              parseBool(os.Getenv("ALLOW_FORK_PRS"), false),
 		ReviewDrafts:            parseBool(os.Getenv("REVIEW_DRAFTS"), false),
 		ReviewExistingOnStart:   parseBool(os.Getenv("REVIEW_EXISTING_ON_START"), false),
-		PollInterval:            time.Duration(parseIntEnv("POLL_INTERVAL_SECONDS", 60, 15)) * time.Second,
+		PollInterval:            time.Duration(parseIntEnv("POLL_INTERVAL_SECONDS", 30, 10)) * time.Second,
 		MaxReviewsPerPoll:       parseIntEnv("MAX_REVIEWS_PER_POLL", 5, 1),
 		StatePath:               envOr("STATE_PATH", "/data/state.json"),
 
@@ -235,7 +236,7 @@ func loadConfig() (Config, error) {
 		FXBinary:         envOr("FX_BINARY", "fx"),
 		FXTimeout:        time.Duration(parseIntEnv("FX_TIMEOUT_SECONDS", 480, 60)) * time.Second,
 		FXMinDiffChars:   parseIntEnv("FX_MIN_DIFF_CHARS", 0, 0),
-		FXMaxSteps:       parseIntEnv("FX_MAX_STEPS", 0, 0),
+		FXMaxSteps:       parseIntEnv("FX_MAX_STEPS", 12, 0),
 		LLMAPIBase:       strings.TrimRight(strings.TrimSpace(os.Getenv("REVIEW_API_BASE")), "/"),
 		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
 		LLMModelFast:     envOr("REVIEW_MODEL", "gpt-4o-mini"),
@@ -248,6 +249,7 @@ func loadConfig() (Config, error) {
 		LLMSendSampling:   parseBool(os.Getenv("REVIEW_SEND_SAMPLING_PARAMS"), false),
 		LLMTimeout:        time.Duration(parseIntEnv("REVIEW_TIMEOUT_SECONDS", 120, 15)) * time.Second,
 		ReviewVerifyPass:  parseBool(os.Getenv("REVIEW_VERIFY_PASS"), true),
+		IncrementalReview: parseBool(os.Getenv("REVIEW_INCREMENTAL"), true),
 		LoadRepoRules:     parseBool(os.Getenv("REVIEW_LOAD_REPO_RULES"), true),
 		ReviewMaxFindings: parseIntEnv("REVIEW_MAX_FINDINGS", 6, 1),
 		UserAgent:         envOr("USER_AGENT", "pr-review-bot/1.0"),
@@ -497,6 +499,8 @@ type ghBackend interface {
 	listOpenPRs(ctx context.Context, repo string) ([]PR, error)
 	getPR(ctx context.Context, repo string, number int) (PR, error)
 	getPRDiff(ctx context.Context, repo string, number int) (string, error)
+	compareCommits(ctx context.Context, repo, baseSHA, headSHA string) (commitCompare, error)
+	getLastBotReviewSummary(ctx context.Context, repo string, number int, prevSHA string) string
 	getRepoRules(ctx context.Context, repo, ref string) (string, []string)
 	upsertPRComment(ctx context.Context, repo string, number int, body string) (string, error)
 	createPRReview(ctx context.Context, repo string, number int, req pullReviewRequest) (string, error)
@@ -862,33 +866,14 @@ func (g *githubClient) getPRDiff(ctx context.Context, repo string, number int) (
 		if err != nil {
 			return "", err
 		}
-		var files []struct {
-			Filename         string `json:"filename"`
-			PreviousFilename string `json:"previous_filename"`
-			Status           string `json:"status"`
-			Patch            string `json:"patch"`
-		}
+		var files []githubDiffFile
 		if err := json.Unmarshal(raw, &files); err != nil {
 			return "", fmt.Errorf("解析 PR 文件列表失败: %w", err)
 		}
 		if len(files) == 0 {
 			break
 		}
-		for _, f := range files {
-			prev := f.PreviousFilename
-			if prev == "" {
-				prev = f.Filename
-			}
-			fmt.Fprintf(&out, "diff --git a/%s b/%s\n", prev, f.Filename)
-			if f.Patch != "" {
-				out.WriteString(f.Patch)
-				if !strings.HasSuffix(f.Patch, "\n") {
-					out.WriteByte('\n')
-				}
-			} else if f.Status != "" {
-				fmt.Fprintf(&out, "# (%s: GitHub API 未返回文本 patch，可能为二进制或超大文件)\n", f.Status)
-			}
-		}
+		out.WriteString(formatFilesDiff(files))
 		if len(files) < 100 {
 			break
 		}
@@ -1065,21 +1050,77 @@ func buildVerifyPrompt(basePrompt string, candidates []reviewFinding) (string, e
 	return basePrompt + "\n\n【待复核的初审候选问题（请逐条核查是否为误报）】\n```json\n" + string(b) + "\n```", nil
 }
 
-func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, modelOverride string, dryRun bool, llm llmFunc) (string, error) {
+func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, prevSHA, modelOverride string, dryRun bool, llm llmFunc) (string, error) {
 	rawDiff, err := gh.getPRDiff(ctx, repo, pr.Number)
 	if err != nil {
 		return "", err
 	}
-	filtered, keptFiles, skippedFiles := filterDiff(rawDiff)
-	if strings.TrimSpace(filtered) == "" {
+	fullFiltered, fullKeptFiles, fullSkippedFiles := filterDiff(rawDiff)
+	if strings.TrimSpace(fullFiltered) == "" {
 		note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次 PR 仅包含锁文件/生成物或资源文件（忽略 %d 个文件），无需代码审查。\n\n<sub>commit `%s`</sub>",
-			commentMarker, len(skippedFiles), shortSHA(pr.Head.SHA))
+			commentMarker, len(fullSkippedFiles), shortSHA(pr.Head.SHA))
 		if dryRun {
 			fmt.Println(note)
 		} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
 			return "", err
 		}
 		return "skipped", nil
+	}
+	// 始终基于完整 PR diff（base...head）建立行内锚定白名单，避免增量复审命中回滚行或截断外行号触发 GitHub 422。
+	fullValidRightLines := annotateDiff(fullFiltered).ValidRightLines
+
+	filtered, keptFiles, skippedFiles := fullFiltered, fullKeptFiles, fullSkippedFiles
+	var scope reviewScope
+	if cfg.IncrementalReview && prevSHA != "" && prevSHA != pr.Head.SHA {
+		cmp, cmpErr := gh.compareCommits(ctx, repo, prevSHA, pr.Head.SHA)
+		switch {
+		case cmpErr != nil:
+			logLine("%s#%d@%s 增量对比 %s..%s 失败，回退全量审查: %v", repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA), cmpErr)
+		case cmp.Status == "identical":
+			note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次提交相对上次已审提交 `%s` 无代码变更，跳过重复审查。\n\n<sub>commit `%s`（增量 `%s..%s`）</sub>",
+				commentMarker, shortSHA(prevSHA), shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA))
+			if dryRun {
+				fmt.Println(note)
+			} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
+				return "", err
+			}
+			logLine("%s#%d@%s 相对 %s 无代码差异，跳过重复审查", repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA))
+			return "skipped", nil
+		case cmp.Status != "ahead" || cmp.BehindBy > 0:
+			logLine("%s#%d@%s 检测到分支改写/变基（status=%s, behind=%d），回退全量审查", repo, pr.Number, shortSHA(pr.Head.SHA), cmp.Status, cmp.BehindBy)
+		case cmp.HasMerge:
+			logLine("%s#%d@%s 增量区间含合并提交，回退全量审查", repo, pr.Number, shortSHA(pr.Head.SHA))
+		case cmp.TotalFiles >= 300:
+			logLine("%s#%d@%s 增量文件数达到 Compare API 上限（%d），回退全量审查", repo, pr.Number, shortSHA(pr.Head.SHA), cmp.TotalFiles)
+		default:
+			incFiltered, incKept, incSkipped := filterDiff(cmp.Diff)
+			if strings.TrimSpace(incFiltered) == "" {
+				note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次增量提交仅包含锁文件/生成物或无代码变更（忽略 %d 个文件），跳过重复审查。\n\n<sub>commit `%s`（增量 `%s..%s`）</sub>",
+					commentMarker, len(incSkipped), shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA))
+				if dryRun {
+					fmt.Println(note)
+				} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
+					return "", err
+				}
+				logLine("%s#%d@%s 增量提交（%s..%s）无待审代码文件（忽略 %d 个），跳过重复审查", repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA), len(incSkipped))
+				return "skipped", nil
+			}
+			if len(incFiltered) < len(fullFiltered) {
+				filtered, keptFiles, skippedFiles = incFiltered, incKept, incSkipped
+				scope = reviewScope{
+					Incremental:   true,
+					PrevSHA:       prevSHA,
+					PriorFindings: gh.getLastBotReviewSummary(ctx, repo, pr.Number, prevSHA),
+					FullFileCount: len(fullKeptFiles),
+				}
+				logLine("%s#%d@%s 启用增量复审（%s..%s，%d/%d 文件，diff %d/%d 字节，上轮问题 %d 字节）",
+					repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA),
+					len(keptFiles), len(fullKeptFiles), len(filtered), len(fullFiltered), len(scope.PriorFindings))
+			} else {
+				logLine("%s#%d@%s 增量 diff（%d 字节）未小于全量（%d 字节），回退全量审查",
+					repo, pr.Number, shortSHA(pr.Head.SHA), len(incFiltered), len(fullFiltered))
+			}
+		}
 	}
 
 	truncated := false
@@ -1107,7 +1148,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		if err != nil {
 			return "", err
 		}
-		fxFindings, meta, err := runFXReview(ctx, cfg, tok, repo, pr, model, ann, keptFiles, skippedFiles, truncated, repoRules)
+		fxFindings, meta, err := runFXReview(ctx, cfg, tok, repo, pr, model, ann, keptFiles, skippedFiles, truncated, repoRules, scope)
 		if err != nil {
 			var pe *fxParseError
 			if !errors.As(err, &pe) || llm == nil {
@@ -1137,6 +1178,12 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 			parts = append(parts, "PR 描述：\n"+body)
 		} else {
 			parts = append(parts, "PR 描述：（无）")
+		}
+		if scope.Incremental {
+			parts = append(parts, fmt.Sprintf("【增量复审范围】本次仅审查 `%s..%s` 的新增提交变更（整个 PR 共 %d 个文件），请重点检查增量改动是否引入新问题以及上轮问题是否已修复。", shortSHA(scope.PrevSHA), shortSHA(pr.Head.SHA), scope.FullFileCount))
+			if strings.TrimSpace(scope.PriorFindings) != "" {
+				parts = append(parts, "【上轮审查指出的问题】\n"+scope.PriorFindings)
+			}
 		}
 		if repoRules != "" {
 			parts = append(parts, "【仓库审查规则（来自 base 分支，必须遵守）】\n"+repoRules)
@@ -1180,7 +1227,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 	findings = sortAndCapFindings(findings, cfg.ReviewMaxFindings)
 
 	if len(findings) == 0 {
-		note := buildCleanCommentBody(displayModel, pr.Head.SHA, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars, loadedRules)
+		note := buildCleanCommentBody(displayModel, pr.Head.SHA, len(keptFiles), len(skippedFiles), truncated, cfg.LLMMaxDiffChars, loadedRules, scope.PrevSHA)
 		if dryRun {
 			fmt.Println(note)
 			return usedModel, nil
@@ -1193,7 +1240,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		return usedModel, nil
 	}
 
-	req := buildReviewPayload(pr.Head.SHA, findings, ann.ValidRightLines, len(keptFiles), len(skippedFiles), rawCount, truncated, cfg.LLMMaxDiffChars, displayModel, verifyModel, loadedRules)
+	req := buildReviewPayload(pr.Head.SHA, findings, fullValidRightLines, len(keptFiles), len(skippedFiles), rawCount, truncated, cfg.LLMMaxDiffChars, displayModel, verifyModel, loadedRules, scope.PrevSHA)
 	if dryRun {
 		fmt.Println(formatDryRunReview(req))
 		return usedModel, nil
@@ -1233,7 +1280,8 @@ func pollOnce(ctx context.Context, cfg Config, gh ghBackend, reviewed map[string
 				continue
 			}
 			key := fmt.Sprintf("%s#%d", repo, pr.Number)
-			if reviewed[key] == pr.Head.SHA {
+			prevSHA := reviewed[key]
+			if prevSHA == pr.Head.SHA {
 				continue
 			}
 			if seedOnly {
@@ -1244,7 +1292,7 @@ func pollOnce(ctx context.Context, cfg Config, gh ghBackend, reviewed map[string
 			if processed >= cfg.MaxReviewsPerPoll {
 				break
 			}
-			if _, err := reviewPR(ctx, cfg, gh, repo, pr, "", false, llm); err != nil {
+			if _, err := reviewPR(ctx, cfg, gh, repo, pr, prevSHA, "", false, llm); err != nil {
 				logLine("审查 %s@%s 失败（下轮重试）: %v", key, shortSHA(pr.Head.SHA), err)
 				continue
 			}
@@ -1285,6 +1333,7 @@ func parsePRRef(ref string) (string, int, error) {
 func main() {
 	once := flag.Bool("once", false, "只执行一轮扫描后退出")
 	prRef := flag.String("review-pr", "", "手动审查单个 PR，格式 owner/repo#123")
+	sinceSHA := flag.String("since", "", "配合 --review-pr 使用，指定上次已审 commit SHA 执行增量复审")
 	model := flag.String("model", "", "手动审查时覆盖模型名")
 	dryRun := flag.Bool("dry-run", false, "配合 --review-pr 使用，只打印不评论")
 	flag.Parse()
@@ -1311,7 +1360,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "拉取 PR 失败: %v\n", err)
 			os.Exit(1)
 		}
-		if _, err := reviewPR(ctx, cfg, gh, repo, pr, *model, *dryRun, callOpenAICompatible); err != nil {
+		if _, err := reviewPR(ctx, cfg, gh, repo, pr, strings.TrimSpace(*sinceSHA), *model, *dryRun, callOpenAICompatible); err != nil {
 			fmt.Fprintf(os.Stderr, "审查失败: %v\n", err)
 			os.Exit(1)
 		}
@@ -1340,8 +1389,8 @@ func main() {
 	if cfg.GitHubAppID != "" {
 		authMode = "app:" + cfg.GitHubAppID
 	}
-	logLine("启动 pr-review-bot (Go)：engine=%s auth=%s owner=%s fast=%s deep=%s interval=%s allow_forks=%v existing_on_start=%v",
-		cfg.ReviewEngine, authMode, cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.AllowForks, cfg.ReviewExistingOnStart)
+	logLine("启动 pr-review-bot (Go)：engine=%s auth=%s owner=%s fast=%s deep=%s interval=%s max_steps=%d incremental=%v allow_forks=%v existing_on_start=%v",
+		cfg.ReviewEngine, authMode, cfg.GitHubOwner, cfg.LLMModelFast, cfg.LLMModelDeep, cfg.PollInterval, cfg.FXMaxSteps, cfg.IncrementalReview, cfg.AllowForks, cfg.ReviewExistingOnStart)
 
 	for {
 		count, err := pollOnce(ctx, cfg, gh, reviewed, firstBoot, callOpenAICompatible)

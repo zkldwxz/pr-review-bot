@@ -69,6 +69,51 @@ type pullReviewRequest struct {
 	Comments []inlineReviewComment `json:"comments,omitempty"`
 }
 
+// reviewScope 描述本次审查是全量 PR 审查还是针对上次已审提交的增量复审。
+type reviewScope struct {
+	Incremental   bool
+	PrevSHA       string
+	PriorFindings string
+	FullFileCount int
+}
+
+// commitCompare 表示 GitHub Compare API（prevSHA...headSHA）的精简比对结果。
+type commitCompare struct {
+	Status     string
+	BehindBy   int
+	TotalFiles int
+	HasMerge   bool
+	Diff       string
+}
+
+type githubDiffFile struct {
+	Filename         string `json:"filename"`
+	PreviousFilename string `json:"previous_filename"`
+	Status           string `json:"status"`
+	Patch            string `json:"patch"`
+}
+
+// formatFilesDiff 将 GitHub API 返回的逐文件 patch 列表拼接为标准 unified diff。
+func formatFilesDiff(files []githubDiffFile) string {
+	var out strings.Builder
+	for _, f := range files {
+		prev := f.PreviousFilename
+		if prev == "" {
+			prev = f.Filename
+		}
+		fmt.Fprintf(&out, "diff --git a/%s b/%s\n", prev, f.Filename)
+		if f.Patch != "" {
+			out.WriteString(f.Patch)
+			if !strings.HasSuffix(f.Patch, "\n") {
+				out.WriteByte('\n')
+			}
+		} else if f.Status != "" {
+			fmt.Fprintf(&out, "# (%s: GitHub API 未返回文本 patch，可能为二进制或超大文件)\n", f.Status)
+		}
+	}
+	return out.String()
+}
+
 // annotatedDiff 保存带 [L行号] 标记的 diff 文本，以及各文件合法的右侧行号集合。
 type annotatedDiff struct {
 	Text            string
@@ -478,6 +523,7 @@ func buildReviewPayload(
 	maxDiffChars int,
 	fastModel, verifyModel string,
 	loadedRules []string,
+	prevSHA string,
 ) pullReviewRequest {
 	inline := make([]inlineReviewComment, 0, len(findings))
 	var unanchored []reviewFinding
@@ -519,7 +565,11 @@ func buildReviewPayload(
 		}
 	}
 
-	meta := fmt.Sprintf("commit `%s` · 已审查 %d 个文件", shortSHA(commitSHA), keptCount)
+	commitMeta := fmt.Sprintf("commit `%s`", shortSHA(commitSHA))
+	if prevSHA != "" {
+		commitMeta = fmt.Sprintf("commit `%s`（增量 `%s..%s`）", shortSHA(commitSHA), shortSHA(prevSHA), shortSHA(commitSHA))
+	}
+	meta := fmt.Sprintf("%s · 已审查 %d 个文件", commitMeta, keptCount)
 	if skippedCount > 0 {
 		meta += fmt.Sprintf("，忽略 %d 个锁文件/生成物", skippedCount)
 	}
@@ -545,8 +595,12 @@ func buildReviewPayload(
 	}
 }
 
-func buildCleanCommentBody(model, sha string, keptCount, skippedCount int, truncated bool, maxDiffChars int, loadedRules []string) string {
-	meta := fmt.Sprintf("commit `%s` · 已审查 %d 个文件", shortSHA(sha), keptCount)
+func buildCleanCommentBody(model, sha string, keptCount, skippedCount int, truncated bool, maxDiffChars int, loadedRules []string, prevSHA string) string {
+	commitMeta := fmt.Sprintf("commit `%s`", shortSHA(sha))
+	if prevSHA != "" {
+		commitMeta = fmt.Sprintf("commit `%s`（增量 `%s..%s`）", shortSHA(sha), shortSHA(prevSHA), shortSHA(sha))
+	}
+	meta := fmt.Sprintf("%s · 已审查 %d 个文件", commitMeta, keptCount)
 	if skippedCount > 0 {
 		meta += fmt.Sprintf("，忽略 %d 个锁文件/生成物", skippedCount)
 	}
@@ -646,6 +700,171 @@ func (g *githubClient) createPRReview(ctx context.Context, repo string, number i
 		return fmt.Sprintf("review:%d(inline:%d)", resp.ID, len(req.Comments)), nil
 	}
 	return fmt.Sprintf("review(inline:%d)", len(req.Comments)), nil
+}
+
+// compareCommits 调用 GitHub Compare API 对比 prevSHA...headSHA，用于同 PR 追加提交的增量复审。
+func (g *githubClient) compareCommits(ctx context.Context, repo, baseSHA, headSHA string) (commitCompare, error) {
+	rel := fmt.Sprintf("repos/%s/compare/%s...%s", repo, url.PathEscape(baseSHA), url.PathEscape(headSHA))
+	raw, err := g.do(ctx, http.MethodGet, rel, "application/vnd.github+json", nil)
+	if err != nil {
+		return commitCompare{}, err
+	}
+	var resp struct {
+		Status   string `json:"status"`
+		BehindBy int    `json:"behind_by"`
+		Commits  []struct {
+			Parents []struct {
+				SHA string `json:"sha"`
+			} `json:"parents"`
+		} `json:"commits"`
+		Files []githubDiffFile `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return commitCompare{}, fmt.Errorf("解析 Compare 响应失败: %w", err)
+	}
+	hasMerge := false
+	for _, c := range resp.Commits {
+		if len(c.Parents) > 1 {
+			hasMerge = true
+			break
+		}
+	}
+	return commitCompare{
+		Status:     resp.Status,
+		BehindBy:   resp.BehindBy,
+		TotalFiles: len(resp.Files),
+		HasMerge:   hasMerge,
+		Diff:       formatFilesDiff(resp.Files),
+	}, nil
+}
+
+// stripInlineFindingDigest 从行内评论正文中提取精简的标题与结论摘要，去掉折叠详情与 suggestion 块。
+func stripInlineFindingDigest(body string) string {
+	s := strings.ReplaceAll(body, commentMarker, "")
+	for _, cut := range []string{"<details>", "```suggestion"} {
+		if idx := strings.Index(s, cut); idx >= 0 {
+			s = s[:idx]
+		}
+	}
+	var lines []string
+	for _, ln := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	return strings.Join(lines, " — ")
+}
+
+// stripUnanchoredReviewBody 从 review 顶层正文中提取未锚定的问题段落（去掉标记、首行汇总与底栏 <sub>）。
+func stripUnanchoredReviewBody(body string) string {
+	s := strings.ReplaceAll(body, commentMarker, "")
+	if idx := strings.LastIndex(s, "<sub>"); idx >= 0 {
+		s = s[:idx]
+	}
+	var lines []string
+	for _, ln := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "**PR-Review-Bot**") {
+			continue
+		}
+		lines = append(lines, t)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// getLastBotReviewSummary 读取上轮匹配 prevSHA 的 bot 审查问题摘要（供增量复审核对是否已修复；出错时返回空串不阻塞审查）。
+func (g *githubClient) getLastBotReviewSummary(ctx context.Context, repo string, number int, prevSHA string) string {
+	if prevSHA == "" {
+		return ""
+	}
+	var lastID int64
+	var lastBody string
+	for page := 1; page <= 5; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100&page=%d", repo, number, page), "application/vnd.github+json", nil)
+		if err != nil {
+			logLine("读取 %s#%d 历史审查记录失败（忽略）: %v", repo, number, err)
+			return ""
+		}
+		var reviews []struct {
+			ID       int64  `json:"id"`
+			CommitID string `json:"commit_id"`
+			Body     string `json:"body"`
+		}
+		if err := json.Unmarshal(raw, &reviews); err != nil {
+			return ""
+		}
+		if len(reviews) == 0 {
+			break
+		}
+		for _, r := range reviews {
+			if strings.Contains(r.Body, commentMarker) && r.CommitID == prevSHA {
+				lastID = r.ID
+				lastBody = r.Body
+			}
+		}
+		if len(reviews) < 100 {
+			break
+		}
+	}
+	if lastID == 0 {
+		return ""
+	}
+
+	var items []string
+	if unanchored := stripUnanchoredReviewBody(lastBody); unanchored != "" {
+		items = append(items, unanchored)
+	}
+	for page := 1; page <= 5; page++ {
+		raw, err := g.do(ctx, http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=100&page=%d", repo, number, page), "application/vnd.github+json", nil)
+		if err != nil {
+			logLine("读取 %s#%d 历史行内评论失败（忽略）: %v", repo, number, err)
+			break
+		}
+		var comments []struct {
+			ReviewID     int64  `json:"pull_request_review_id"`
+			Path         string `json:"path"`
+			Line         *int   `json:"line"`
+			OriginalLine *int   `json:"original_line"`
+			Body         string `json:"body"`
+		}
+		if err := json.Unmarshal(raw, &comments); err != nil {
+			break
+		}
+		if len(comments) == 0 {
+			break
+		}
+		for _, c := range comments {
+			if c.ReviewID != lastID || !strings.Contains(c.Body, commentMarker) {
+				continue
+			}
+			lineNo := 0
+			if c.Line != nil && *c.Line > 0 {
+				lineNo = *c.Line
+			} else if c.OriginalLine != nil && *c.OriginalLine > 0 {
+				lineNo = *c.OriginalLine
+			}
+			digest := stripInlineFindingDigest(c.Body)
+			if digest == "" {
+				continue
+			}
+			loc := c.Path
+			if lineNo > 0 {
+				loc = fmt.Sprintf("%s:%d", c.Path, lineNo)
+			}
+			items = append(items, fmt.Sprintf("- `%s` %s", loc, digest))
+		}
+		if len(comments) < 100 {
+			break
+		}
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	summary := strings.Join(items, "\n")
+	if len(summary) > 3000 {
+		summary = truncateUTF8(summary, 3000) + "\n...（上轮问题列表已截断）"
+	}
+	return summary
 }
 
 func formatDryRunReview(req pullReviewRequest) string {

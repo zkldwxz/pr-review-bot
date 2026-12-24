@@ -44,13 +44,16 @@ func testConfig(statePath string) Config {
 }
 
 type fakeGitHub struct {
-	repos    []string
-	prs      map[string][]PR
-	diffs    map[string]string
-	rules    string
-	loaded   []string
-	comments []string
-	reviews  []pullReviewRequest
+	repos         []string
+	prs           map[string][]PR
+	diffs         map[string]string
+	compares      map[string]commitCompare
+	compareErr    error
+	priorFindings map[string]string
+	rules         string
+	loaded        []string
+	comments      []string
+	reviews       []pullReviewRequest
 }
 
 func (f *fakeGitHub) listRepos(context.Context, Config) ([]string, error) {
@@ -69,6 +72,18 @@ func (f *fakeGitHub) getPR(_ context.Context, repo string, number int) (PR, erro
 }
 func (f *fakeGitHub) getPRDiff(_ context.Context, repo string, number int) (string, error) {
 	return f.diffs[repo], nil
+}
+func (f *fakeGitHub) compareCommits(_ context.Context, repo, baseSHA, headSHA string) (commitCompare, error) {
+	if f.compareErr != nil {
+		return commitCompare{}, f.compareErr
+	}
+	if cmp, ok := f.compares[baseSHA+".."+headSHA]; ok {
+		return cmp, nil
+	}
+	return commitCompare{}, errors.New("compare not configured")
+}
+func (f *fakeGitHub) getLastBotReviewSummary(_ context.Context, _ string, _ int, prevSHA string) string {
+	return f.priorFindings[prevSHA]
 }
 func (f *fakeGitHub) getRepoRules(_ context.Context, _, _ string) (string, []string) {
 	return f.rules, f.loaded
@@ -184,7 +199,7 @@ func TestFallbackAndStatePerms(t *testing.T) {
 		diffs: map[string]string{"demo/app": "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+ok\n"},
 	}
 	var seen []string
-	used, err := reviewPR(t.Context(), cfg, gh, "demo/app", gh.prs["demo/app"][0], "", false, func(_ context.Context, _ Config, model, sysPrompt, _ string) (string, error) {
+	used, err := reviewPR(t.Context(), cfg, gh, "demo/app", gh.prs["demo/app"][0], "", "", false, func(_ context.Context, _ Config, model, sysPrompt, _ string) (string, error) {
 		seen = append(seen, model)
 		if sysPrompt == verifierSystemPrompt {
 			return `{"results":[{"index":0,"keep":true,"reason":"ok"}]}`, nil
@@ -538,4 +553,113 @@ func TestGitHubAppMultiOwnerIsolation(t *testing.T) {
 	if _, err := gh.getPR(t.Context(), "my-user/pub", 2); err != nil {
 		t.Fatalf("user getPR failed: %v", err)
 	}
+}
+
+func TestReviewPRIncrementalFlowAndFallbacks(t *testing.T) {
+	fullDiff := strings.Join([]string{
+		"diff --git a/big.go b/big.go",
+		"@@ -1,3 +1,6 @@",
+		" package app",
+		"+func big1() {}",
+		"+func big2() {}",
+		"+func big3() {}",
+		"diff --git a/small.go b/small.go",
+		"@@ -1,2 +1,3 @@",
+		" package app",
+		"+func smallFix() {}",
+	}, "\n") + "\n"
+	incDiff := strings.Join([]string{
+		"diff --git a/small.go b/small.go",
+		"@@ -1,2 +1,3 @@",
+		" package app",
+		"+func smallFix() {}",
+	}, "\n") + "\n"
+
+	t.Run("ahead uses incremental diff, injects prior findings, anchors against full PR", func(t *testing.T) {
+		cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+		cfg.IncrementalReview = true
+		cfg.ReviewVerifyPass = false
+		gh := &fakeGitHub{
+			diffs: map[string]string{"demo/app": fullDiff},
+			compares: map[string]commitCompare{
+				"sha1111..sha2222": {Status: "ahead", TotalFiles: 1, Diff: incDiff},
+			},
+			priorFindings: map[string]string{"sha1111": "- `small.go:2` 🔴 **上轮空指针** — 需判空"},
+		}
+		var seenPrompt string
+		mockLLM := func(_ context.Context, _ Config, _, _, user string) (string, error) {
+			seenPrompt = user
+			// 1 finding in full PR diff (anchors inline), 1 finding on a line outside full PR diff (must land unanchored, never invalid inline).
+			return `{"findings":[` +
+				`{"severity":"bug","path":"small.go","line":2,"title":"修复不完整","summary":"仍未判空"},` +
+				`{"severity":"warning","path":"reverted.go","line":99,"title":"回滚残留","summary":"不在PR diff中"}` +
+				`]}`, nil
+		}
+		pr := makePR(10, "sha2222", "demo/app", "demo/app", false)
+		if _, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "sha1111", "", false, mockLLM); err != nil {
+			t.Fatalf("incremental reviewPR failed: %v", err)
+		}
+		if strings.Contains(seenPrompt, "func big1()") || !strings.Contains(seenPrompt, "func smallFix()") || !strings.Contains(seenPrompt, "上轮空指针") {
+			t.Fatalf("expected incremental prompt only, got: %s", seenPrompt)
+		}
+		if len(gh.reviews) != 1 || len(gh.reviews[0].Comments) != 1 || gh.reviews[0].Comments[0].Path != "small.go" {
+			t.Fatalf("expected 1 inline + 1 unanchored review, got %+v", gh.reviews)
+		}
+		if !strings.Contains(gh.reviews[0].Body, "增量 `sha1111..sha2222`") || !strings.Contains(gh.reviews[0].Body, "回滚残留") {
+			t.Fatalf("unexpected review body: %s", gh.reviews[0].Body)
+		}
+	})
+
+	t.Run("diverged or merge falls back to full diff", func(t *testing.T) {
+		for name, cmp := range map[string]commitCompare{
+			"diverged": {Status: "diverged", BehindBy: 2, TotalFiles: 1, Diff: incDiff},
+			"merge":    {Status: "ahead", HasMerge: true, TotalFiles: 1, Diff: incDiff},
+		} {
+			cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+			cfg.IncrementalReview = true
+			gh := &fakeGitHub{
+				diffs:    map[string]string{"demo/app": fullDiff},
+				compares: map[string]commitCompare{"sha1111..sha2222": cmp},
+			}
+			var seenPrompt string
+			mockLLM := func(_ context.Context, _ Config, _, _, user string) (string, error) {
+				seenPrompt = user
+				return `{"findings":[]}`, nil
+			}
+			pr := makePR(11, "sha2222", "demo/app", "demo/app", false)
+			if _, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "sha1111", "", false, mockLLM); err != nil {
+				t.Fatalf("%s fallback failed: %v", name, err)
+			}
+			if !strings.Contains(seenPrompt, "func big1()") {
+				t.Fatalf("%s should fall back to full diff, got: %s", name, seenPrompt)
+			}
+			if len(gh.comments) != 1 || strings.Contains(gh.comments[0], "增量") {
+				t.Fatalf("%s clean comment should not be marked incremental: %v", name, gh.comments)
+			}
+		}
+	})
+
+	t.Run("lockfile-only or identical incremental commit skips LLM", func(t *testing.T) {
+		for name, cmp := range map[string]commitCompare{
+			"lockfile_only": {Status: "ahead", TotalFiles: 1, Diff: "diff --git a/go.sum b/go.sum\n@@ -1 +1 @@\n+hash\n"},
+			"identical":     {Status: "identical", TotalFiles: 0, Diff: ""},
+		} {
+			cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+			cfg.IncrementalReview = true
+			gh := &fakeGitHub{
+				diffs:    map[string]string{"demo/app": fullDiff},
+				compares: map[string]commitCompare{"sha1111..sha2222": cmp},
+			}
+			llmCalled := false
+			mockLLM := func(_ context.Context, _ Config, _, _, _ string) (string, error) {
+				llmCalled = true
+				return `{"findings":[]}`, nil
+			}
+			pr := makePR(12, "sha2222", "demo/app", "demo/app", false)
+			res, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "sha1111", "", false, mockLLM)
+			if err != nil || res != "skipped" || llmCalled || len(gh.comments) != 1 {
+				t.Fatalf("%s expected skip without LLM: res=%q llmCalled=%v comments=%v err=%v", name, res, llmCalled, gh.comments, err)
+			}
+		}
+	})
 }

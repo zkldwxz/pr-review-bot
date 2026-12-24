@@ -79,7 +79,7 @@ func TestBuildReviewPayloadDevinStyle(t *testing.T) {
 			Summary:  "未在 diff hunk 中但仍需提示。",
 		},
 	}
-	req := buildReviewPayload("abcdef1234567", findings, valid, 2, 0, 3, false, 60000, "fast", "deep", []string{"REVIEW.md"})
+	req := buildReviewPayload("abcdef1234567", findings, valid, 2, 0, 3, false, 60000, "fast", "deep", []string{"REVIEW.md"}, "")
 	if req.Event != "COMMENT" || req.CommitID != "abcdef1234567" {
 		t.Fatalf("unexpected review header: %+v", req)
 	}
@@ -209,5 +209,67 @@ func TestRepairFindingsJSON(t *testing.T) {
 	}
 	if _, err := repairFindingsJSON(t.Context(), cfg, "fast-m", "broken", failLLM); err == nil {
 		t.Fatal("expected error when repaired output is still invalid")
+	}
+}
+
+func TestCompareCommitsAndLastBotReviewSummary(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/compare/sha1111...sha2222":
+			_, _ = w.Write([]byte(`{
+				"status": "ahead",
+				"behind_by": 0,
+				"commits": [{"parents": [{"sha": "sha1111"}]}],
+				"files": [{"filename": "a.go", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+			}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/compare/sha1111...sha_merge":
+			_, _ = w.Write([]byte(`{
+				"status": "ahead",
+				"behind_by": 0,
+				"commits": [{"parents": [{"sha": "sha1111"}, {"sha": "main999"}]}],
+				"files": [{"filename": "main_only.go", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"}]
+			}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/pulls/15/reviews":
+			_, _ = w.Write([]byte(`[
+				{"id": 100, "commit_id": "sha0000", "body": "<!-- pr-review-bot -->\n**PR-Review-Bot** 发现 **1** 个潜在问题。\n\n🔴 **旧轮问题**（` + "`old.go:1`" + `）\n\n不应出现\n\n<sub>commit old</sub>"},
+				{"id": 200, "commit_id": "sha1111", "body": "<!-- pr-review-bot -->\n**PR-Review-Bot** 发现 **2** 个潜在问题。\n\n🔴 **域隔离违规**（` + "`spot.go:29`" + `）\n\n直接引了内部包。\n\n<sub>commit sha1111</sub>"}
+			]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/pulls/15/comments":
+			_, _ = w.Write([]byte(`[
+				{"pull_request_review_id": 100, "path": "old.go", "line": 1, "body": "<!-- pr-review-bot -->\n🔴 **旧轮行内**"},
+				{"pull_request_review_id": 200, "path": "sync.go", "line": null, "original_line": 272, "body": "<!-- pr-review-bot -->\n🔴 **终态任务被丢弃**\n\n再改写被 ON CONFLICT 吞掉。\n\n<details>\n<summary>详情</summary>\n很长的展开内容\n</details>"}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	cfg.GitHubAPIBase = srv.URL
+	gh := newGitHubClient(cfg)
+
+	cmp, err := gh.compareCommits(t.Context(), "demo/app", "sha1111", "sha2222")
+	if err != nil || cmp.Status != "ahead" || cmp.HasMerge || cmp.TotalFiles != 1 || !strings.Contains(cmp.Diff, "+new") {
+		t.Fatalf("unexpected ahead compare: %+v err=%v", cmp, err)
+	}
+	cmpMerge, err := gh.compareCommits(t.Context(), "demo/app", "sha1111", "sha_merge")
+	if err != nil || !cmpMerge.HasMerge {
+		t.Fatalf("expected HasMerge=true for merge commit, got %+v err=%v", cmpMerge, err)
+	}
+
+	summary := gh.getLastBotReviewSummary(t.Context(), "demo/app", 15, "sha1111")
+	for _, want := range []string{"域隔离违规", "sync.go:272", "终态任务被丢弃", "再改写被 ON CONFLICT 吞掉"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q: %s", want, summary)
+		}
+	}
+	for _, banned := range []string{"旧轮问题", "旧轮行内", "很长的展开内容"} {
+		if strings.Contains(summary, banned) {
+			t.Fatalf("summary should not contain %q: %s", banned, summary)
+		}
+	}
+	if empty := gh.getLastBotReviewSummary(t.Context(), "demo/app", 15, "sha_clean"); empty != "" {
+		t.Fatalf("expected empty summary when prevSHA had no review with findings, got %q", empty)
 	}
 }

@@ -61,6 +61,7 @@ GITHUB_OWNER=your-github-username
 
 - `--once`：仅执行一轮轮询后退出
 - `--review-pr owner/repo#123`：手动审查指定 PR
+- `--since <sha>`：配合 `--review-pr` 使用，指定上次已审 commit SHA 执行增量复审
 - `--model <name>`：临时覆盖审查模型
 - `--dry-run`：仅输出审查结果，不发表或更新 GitHub 评论
 
@@ -72,6 +73,8 @@ GITHUB_OWNER=your-github-username
 | `FX_BINARY` | `fx` | `fx` 可执行文件路径 |
 | `FX_TIMEOUT_SECONDS` | `480` | 单次 `fx` 审查超时（秒，最小 60） |
 | `FX_MIN_DIFF_CHARS` | `0` | `fx` 模式下低于该字符数的小 PR 走快通道 `llm`（0 = 全走 `fx`） |
+| `FX_MAX_STEPS` | `12` | `fx` 模式最大 LLM 回合数上限（0 = 不限制；单回合可并行调用多个工具） |
+| `REVIEW_INCREMENTAL` | `true` | 同一 PR 追加提交时优先只审增量 diff（自动识别变基/合并提交并回退全量） |
 | `GITHUB_CLONE_BASE` | `https://github.com` | 浅克隆仓库基地址 |
 | `GITHUB_APP_ID` | 空 | GitHub App ID（与私钥同时配置时启用 App 模式） |
 | `GITHUB_APP_INSTALLATION_ID` | 空 | 可选：安装 ID；留空时按 `GITHUB_OWNER` 自动匹配 |
@@ -91,7 +94,7 @@ GITHUB_OWNER=your-github-username
 | `REVIEW_MAX_FINDINGS` | `6` | 单个 PR 最多发表的问题数 |
 | `REVIEW_FALLBACK_MODEL` | 空 | 可选备选模型（主模型报错时回落一次） |
 | `REVIEW_SEND_SAMPLING_PARAMS` | `false` | 是否发送 `temperature`/`max_tokens`（部分推理模型/网关拒绝） |
-| `POLL_INTERVAL_SECONDS` | `60` | 轮询间隔（最小 15 秒） |
+| `POLL_INTERVAL_SECONDS` | `30` | 轮询间隔（最小 10 秒） |
 | `MAX_REVIEWS_PER_POLL` | `5` | 每轮最多审查 PR 数 |
 | `REVIEW_DEEP_THRESHOLD` | `8000` | 切换深审模型的 diff 字符数阈值 |
 | `REVIEW_MAX_DIFF_CHARS` | `60000` | 单次送审的最大 diff 字符数 |

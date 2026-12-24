@@ -54,6 +54,10 @@ func (e *fxParseError) Unwrap() error {
 	return e.Err
 }
 
+// fxInlineDiffMaxBytes 控制直接内联进 prompt 的带行号 diff 上限（覆盖默认 60KB diff + [L行号] 标注开销），
+// 避免模型额外花费多回合分页读取 pr.diff。
+const fxInlineDiffMaxBytes = 80000
+
 // fxSettingsJSON 生成隔离的 FX_HOME/settings.json，仅通过 env 引用 LLM Key，绝不落盘任何密钥值。
 func fxSettingsJSON(cfg Config, model string) ([]byte, error) {
 	meta := map[string]map[string]bool{
@@ -74,6 +78,14 @@ func fxSettingsJSON(cfg Config, model string) ([]byte, error) {
 	settings := map[string]any{
 		"providers": map[string]any{
 			"review": provider,
+		},
+		// 仓库规则已由 bot 从 base 分支安全读取并注入 prompt，关闭 fx 自动加载避免双份规则与 PR 头改写规则。
+		"context": false,
+		// 只读审查无需在每回合暴露写入/联网工具 schema，降级为 on_demand 以减少每回合输入 token。
+		"tool_placement": map[string]string{
+			"edit_file":  "on_demand",
+			"write_file": "on_demand",
+			"web_fetch":  "on_demand",
 		},
 	}
 	if cfg.FXMaxSteps > 0 {
@@ -234,22 +246,47 @@ func unlockAndRemoveAll(dir string) {
 	_ = os.RemoveAll(dir)
 }
 
-func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, truncated bool, maxDiffChars, maxSteps int, diffFile, diffText, repoRules string) string {
+func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, truncated bool, maxDiffChars, maxSteps int, diffFile, diffText, repoRules string, scope reviewScope) string {
 	body := truncateUTF8(strings.TrimSpace(pr.Body), 2000)
 	if body == "" {
 		body = "（无）"
 	}
-	budget := "目标 3–5 个回合、累计不超过 15 次工具调用内完成并输出最终 JSON"
-	if maxSteps > 0 {
-		budget = fmt.Sprintf("硬上限 %d 步；目标在 %d 步内完成读取并输出最终 JSON（最后 1 步直接输出 JSON，不再调工具）", maxSteps, max(3, maxSteps-4))
+	targetLo, targetHi := 3, 5
+	if scope.Incremental {
+		targetLo, targetHi = 2, 3
 	}
+	if maxSteps > 0 && maxSteps-2 < targetHi {
+		targetHi = max(1, maxSteps-2)
+		if targetLo > targetHi {
+			targetLo = targetHi
+		}
+	}
+	var budget string
+	if targetLo == targetHi {
+		budget = fmt.Sprintf("目标 %d 个回合内完成读取并直接输出最终 JSON", targetHi)
+	} else {
+		budget = fmt.Sprintf("目标 %d–%d 个回合内完成读取并直接输出最终 JSON", targetLo, targetHi)
+	}
+	if maxSteps > 0 {
+		budget += fmt.Sprintf("（硬上限 %d 回合；触及上限会被强制终止并丢失结果，请务必提前收口，最后一回合严禁再调工具）", maxSteps)
+	}
+
 	var parts []string
 	parts = append(parts,
 		"你是一名极其克制的资深代码审查工程师，用简体中文输出结论。",
 		"【严格约束】只做只读代码审查：禁止修改、创建或删除任何文件，禁止执行有副作用的命令。",
 		fmt.Sprintf("仓库：%s#%d\nPR 标题：%s\nPR 描述：\n%s", repo, pr.Number, pr.Title, body),
-		"当前工作目录是 PR head 只读源码树；请结合下方 diff（含 [L行号]）用 read_file / grep_files 沿直接调用链核实假设（状态流、并发/原子性、权限/安全边界、错误处理、资源与数据上限）。",
-		"【效率与步数预算】"+budget+"：\n- 在同一回合内并行批量调用多个 read_file / grep_files，避免每回合只调 1 个工具串行往返。\n- pr.diff 和未修改的同一文件最多读取一次，禁止重复读同一文件。\n- 只看改动 hunk 及其直接上下游定义/调用方；不扫无关测试或全仓漫游。\n- 一旦关键调用链核实完毕，立即停止探索并输出最终 JSON。",
+	)
+	if scope.Incremental {
+		parts = append(parts, fmt.Sprintf(
+			"【增量复审范围】本次仅审查 `%s..%s` 的新增提交变更（整个 PR 共 %d 个文件）；当前工作目录仍是 PR 最新 head 的完整只读源码树，可按需用 read_file / grep_files 查直接调用方。请重点核查增量改动是否引入新问题以及上轮问题是否已修闭环，不要反复重扫未改动的历史代码。",
+			shortSHA(scope.PrevSHA), shortSHA(pr.Head.SHA), scope.FullFileCount,
+		))
+	} else {
+		parts = append(parts, "当前工作目录是 PR head 只读源码树；请结合下方 diff（含 [L行号]）用 read_file / grep_files 沿直接调用链核实假设（状态流、并发/原子性、权限/安全边界、错误处理、资源与数据上限）。")
+	}
+	parts = append(parts,
+		"【效率与回合预算】"+budget+"：\n- 在同一回合内并行批量调用多个 read_file / grep_files（每回合可并行 4–8 个），严禁每回合只调 1 个工具串行往返。\n- 同一文件最多读取一次，禁止重复读同一文件或已内联的 diff。\n- 只看改动 hunk 及其直接上下游定义/调用方；不扫无关测试或全仓漫游。\n- 一旦关键调用链核实完毕，立即停止探索并输出最终 JSON。",
 		fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")),
 	)
 	if len(skippedFiles) > 0 {
@@ -258,13 +295,20 @@ func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, t
 	if truncated {
 		parts = append(parts, fmt.Sprintf("注意：diff 超过 %d 字符已截断，请结合源码树核查完整变更。", maxDiffChars))
 	}
+	if scope.Incremental && strings.TrimSpace(scope.PriorFindings) != "" {
+		parts = append(parts, "【上轮审查指出的问题（核实是否已修复；若仍未闭环可继续指出，已修好则无需重复）】\n"+scope.PriorFindings)
+	}
 	if repoRules != "" {
 		parts = append(parts, "【仓库审查规则（来自 base 分支，必须遵守）】\n"+repoRules)
 	}
-	if len(diffText) <= 24000 {
-		parts = append(parts, "【带 [L行号] 标记的 PR diff】\n```diff\n"+diffText+"\n```")
+	if diffFile == "" || len(diffText) <= fxInlineDiffMaxBytes {
+		label := "【带 [L行号] 标记的 PR diff】"
+		if scope.Incremental {
+			label = fmt.Sprintf("【带 [L行号] 标记的增量 diff（%s..%s）】", shortSHA(scope.PrevSHA), shortSHA(pr.Head.SHA))
+		}
+		parts = append(parts, label+"\n```diff\n"+diffText+"\n```")
 	} else {
-		parts = append(parts, fmt.Sprintf("已将带 [L行号] 标记的 PR diff 保存到 `%s`，请先读取该文件再展开审查。", diffFile))
+		parts = append(parts, fmt.Sprintf("已将带 [L行号] 标记的 PR diff 保存到 `%s`，请先一次性读取该文件再展开审查。", diffFile))
 	}
 	parts = append(parts, `【准入标准 — 只报以下真实问题】
 1. 编译/语法/类型/运行必挂错误（缺失导入、未定义引用、确定性 nil/空指针解引用、越界）。
@@ -300,6 +344,7 @@ func runFXReview(
 	keptFiles, skippedFiles []string,
 	truncated bool,
 	repoRules string,
+	scope reviewScope,
 ) ([]reviewFinding, fxMeta, error) {
 	workDir, err := os.MkdirTemp("", "pr-review-fx-*")
 	if err != nil {
@@ -323,9 +368,12 @@ func runFXReview(
 		return nil, fxMeta{}, err
 	}
 
-	diffFile := filepath.Join(workDir, "pr.diff")
-	if err := os.WriteFile(diffFile, []byte(ann.Text), 0o400); err != nil {
-		return nil, fxMeta{}, err
+	diffFile := ""
+	if len(ann.Text) > fxInlineDiffMaxBytes {
+		diffFile = filepath.Join(workDir, "pr.diff")
+		if err := os.WriteFile(diffFile, []byte(ann.Text), 0o400); err != nil {
+			return nil, fxMeta{}, err
+		}
 	}
 
 	cloneCtx, cloneCancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -335,7 +383,7 @@ func runFXReview(
 		return nil, fxMeta{}, err
 	}
 
-	prompt := buildFXReviewPrompt(repo, pr, keptFiles, skippedFiles, truncated, cfg.LLMMaxDiffChars, cfg.FXMaxSteps, diffFile, ann.Text, repoRules)
+	prompt := buildFXReviewPrompt(repo, pr, keptFiles, skippedFiles, truncated, cfg.LLMMaxDiffChars, cfg.FXMaxSteps, diffFile, ann.Text, repoRules, scope)
 	fxCtx, fxCancel := context.WithTimeout(ctx, cfg.FXTimeout)
 	defer fxCancel()
 
