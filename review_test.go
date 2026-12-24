@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -162,5 +163,51 @@ func TestTruncateUTF8PreservesRunes(t *testing.T) {
 	}
 	if !strings.HasPrefix(truncateUTF8("abc", 10), "abc") {
 		t.Fatal("short string must remain unchanged")
+	}
+}
+
+func TestParseFindingsJSONHandlesProseFenceCommentsAndTrailingComma(t *testing.T) {
+	raw := "检查时注意 {ctx} 上下文，最终结果如下：\n```json\n{\n  // 保留字符串内 URL\n  \"findings\": [\n    {\"severity\": \"bug\", \"path\": \"a.go\", \"line\": 12, \"title\": \"URL被截断\", \"summary\": \"见 https://example.com/a//b\",},\n  ],\n}\n```\n补充说明：{done}"
+	findings, err := parseFindingsJSON(raw)
+	if err != nil {
+		t.Fatalf("parseFindingsJSON failed: %v", err)
+	}
+	if len(findings) != 1 || findings[0].Summary != "见 https://example.com/a//b" {
+		t.Fatalf("unexpected findings: %+v", findings)
+	}
+}
+
+func TestDecodeReviewPayloadRejectsMissingRequiredKey(t *testing.T) {
+	if _, err := parseFindingsJSON(`{"note":"looks fine"}`); err == nil {
+		t.Fatal("expected error when findings key is missing")
+	}
+	if _, err := parseVerifyJSON(`{"note":"ok"}`, []reviewFinding{{Title: "x"}}); err == nil {
+		t.Fatal("expected error when results key is missing")
+	}
+}
+
+func TestRepairFindingsJSON(t *testing.T) {
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	calls := 0
+	mockLLM := func(_ context.Context, _ Config, model, sys, user string) (string, error) {
+		calls++
+		if !strings.Contains(sys, "JSON") || !strings.Contains(user, "title: 未判空") {
+			t.Fatalf("unexpected repair prompt: sys=%q user=%q", sys, user)
+		}
+		return `{"findings":[{"severity":"bug","path":"a.go","line":7,"title":"未判空","summary":"可能 panic"}]}`, nil
+	}
+	got, err := repairFindingsJSON(t.Context(), cfg, "fast-m", `{findings:[{title: 未判空}]}`, mockLLM)
+	if err != nil {
+		t.Fatalf("repairFindingsJSON failed: %v", err)
+	}
+	if calls != 1 || len(got) != 1 || got[0].Title != "未判空" {
+		t.Fatalf("unexpected repair result: calls=%d got=%+v", calls, got)
+	}
+
+	failLLM := func(_ context.Context, _ Config, _, _, _ string) (string, error) {
+		return `still broken`, nil
+	}
+	if _, err := repairFindingsJSON(t.Context(), cfg, "fast-m", "broken", failLLM); err == nil {
+		t.Fatal("expected error when repaired output is still invalid")
 	}
 }

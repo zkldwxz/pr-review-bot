@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -132,6 +133,7 @@ echo '{"exit_code":0,"steps":3,"tool_calls":[{}],"usage":{"input_tokens":500,"ou
 	cfg.ReviewEngine = "fx"
 	cfg.FXBinary = fakeFX
 	cfg.FXTimeout = 15 * time.Second
+	cfg.FXMaxSteps = 20
 	cfg.GitHubCloneBase = "file://" + filepath.Join(tmp, "src")
 
 	pr := makePR(7, "abc1234", "demo/app", "demo/app", false)
@@ -145,5 +147,90 @@ echo '{"exit_code":0,"steps":3,"tool_calls":[{}],"usage":{"input_tokens":500,"ou
 	}
 	if len(findings) != 1 || findings[0].Title != "测试问题" || meta.Steps != 3 || meta.ToolCalls != 1 {
 		t.Fatalf("unexpected fx result: findings=%+v meta=%+v", findings, meta)
+	}
+}
+
+func TestFXSettingsJSONMaxAgentSteps(t *testing.T) {
+	cfg := testConfig(filepath.Join(t.TempDir(), "state.json"))
+	cfg.FXMaxSteps = 0
+	b0, err := fxSettingsJSON(cfg, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b0), "max_agent_steps") {
+		t.Fatalf("expected max_agent_steps omitted when 0: %s", b0)
+	}
+	cfg.FXMaxSteps = 20
+	b1, err := fxSettingsJSON(cfg, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(b1, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if got := parsed["max_agent_steps"]; got != float64(20) {
+		t.Fatalf("expected max_agent_steps=20, got %#v", got)
+	}
+}
+
+func TestReviewPRRepairsMalformedFXOutput(t *testing.T) {
+	tmp := t.TempDir()
+	fakeFX := filepath.Join(tmp, "fx")
+	script := `#!/bin/sh
+echo '{"exit_code":0,"steps":18,"tool_calls":[{}],"usage":{"input_tokens":500,"output_tokens":100,"cache_read_tokens":300},"final_output":"{findings:[{severity:\"bug\",path:\"a.go\",line:1,title:\"未判空\",summary:\"会崩\"}]}"}'
+`
+	if err := os.WriteFile(fakeFX, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(tmp, "src", "demo", "app.git")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + os.Getenv("PATH"), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"}
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		if err := runGit(t.Context(), dir, env, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(repoDir, "init", "--bare", "-q")
+	mustGit(work, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(work, "a.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(work, "add", "a.go")
+	mustGit(work, "commit", "-q", "-m", "init")
+	mustGit(work, "remote", "add", "origin", "file://"+repoDir)
+	mustGit(work, "push", "-q", "origin", "main:refs/heads/main", "HEAD:refs/pull/8/head")
+
+	cfg := testConfig(filepath.Join(tmp, "state.json"))
+	cfg.ReviewEngine = "fx"
+	cfg.FXBinary = fakeFX
+	cfg.FXTimeout = 15 * time.Second
+	cfg.FXMinDiffChars = 1
+	cfg.GitHubCloneBase = "file://" + filepath.Join(tmp, "src")
+	cfg.LoadRepoRules = false
+
+	gh := &fakeGitHub{diffs: map[string]string{"demo/app": "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+package main\n"}}
+	repairCalls := 0
+	mockLLM := func(_ context.Context, _ Config, _, _, user string) (string, error) {
+		repairCalls++
+		if !strings.Contains(user, "未判空") {
+			t.Fatalf("expected raw fx text passed to repair LLM, got %q", user)
+		}
+		return `{"findings":[{"severity":"bug","path":"a.go","line":1,"title":"未判空","summary":"会崩"}]}`, nil
+	}
+	pr := makePR(8, "abc1234", "demo/app", "demo/app", false)
+	pr.Base.Ref = "main"
+	if _, err := reviewPR(t.Context(), cfg, gh, "demo/app", pr, "", false, mockLLM); err != nil {
+		t.Fatalf("reviewPR failed: %v", err)
+	}
+	if repairCalls != 1 || len(gh.reviews) != 1 || len(gh.reviews[0].Comments) != 1 {
+		t.Fatalf("unexpected repair flow: repairCalls=%d reviews=%+v", repairCalls, gh.reviews)
 	}
 }

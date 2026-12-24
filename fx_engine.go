@@ -40,6 +40,20 @@ type fxEnvelope struct {
 	} `json:"usage"`
 }
 
+// fxParseError 表示 fx 进程已正常完成并返回文本，但审查结果不符合结构化 JSON 格式。
+type fxParseError struct {
+	RawText string
+	Err     error
+}
+
+func (e *fxParseError) Error() string {
+	return fmt.Sprintf("fx 返回结果不符合审查 JSON 格式: %v", e.Err)
+}
+
+func (e *fxParseError) Unwrap() error {
+	return e.Err
+}
+
 // fxSettingsJSON 生成隔离的 FX_HOME/settings.json，仅通过 env 引用 LLM Key，绝不落盘任何密钥值。
 func fxSettingsJSON(cfg Config, model string) ([]byte, error) {
 	meta := map[string]map[string]bool{
@@ -57,11 +71,15 @@ func fxSettingsJSON(cfg Config, model string) ([]byte, error) {
 	if cfg.LLMModelFast != "" {
 		provider["reviewer_model"] = cfg.LLMModelFast
 	}
-	return json.MarshalIndent(map[string]any{
+	settings := map[string]any{
 		"providers": map[string]any{
 			"review": provider,
 		},
-	}, "", "  ")
+	}
+	if cfg.FXMaxSteps > 0 {
+		settings["max_agent_steps"] = cfg.FXMaxSteps
+	}
+	return json.MarshalIndent(settings, "", "  ")
 }
 
 // parseFXEnvelope 解析 `fx ask --json` 输出信封。
@@ -216,18 +234,22 @@ func unlockAndRemoveAll(dir string) {
 	_ = os.RemoveAll(dir)
 }
 
-func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, truncated bool, maxDiffChars int, diffFile, diffText, repoRules string) string {
+func buildFXReviewPrompt(repo string, pr PR, keptFiles, skippedFiles []string, truncated bool, maxDiffChars, maxSteps int, diffFile, diffText, repoRules string) string {
 	body := truncateUTF8(strings.TrimSpace(pr.Body), 2000)
 	if body == "" {
 		body = "（无）"
+	}
+	budget := "目标 3–5 个回合、累计不超过 15 次工具调用内完成并输出最终 JSON"
+	if maxSteps > 0 {
+		budget = fmt.Sprintf("硬上限 %d 步；目标在 %d 步内完成读取并输出最终 JSON（最后 1 步直接输出 JSON，不再调工具）", maxSteps, max(3, maxSteps-4))
 	}
 	var parts []string
 	parts = append(parts,
 		"你是一名极其克制的资深代码审查工程师，用简体中文输出结论。",
 		"【严格约束】只做只读代码审查：禁止修改、创建或删除任何文件，禁止执行有副作用的命令。",
 		fmt.Sprintf("仓库：%s#%d\nPR 标题：%s\nPR 描述：\n%s", repo, pr.Number, pr.Title, body),
-		"当前工作目录是 PR head 只读源码树；请结合下方 diff（含 [L行号]）主动用 read_file / grep_files 沿调用链读取相关完整源文件验证假设（前后端状态流、并发/原子性、权限/安全边界、错误处理、资源与数据上限）。",
-		"【效率要求】在同一回合内尽可能并行批量调用多个 read_file / grep_files，避免每步只调用 1 个工具串行往返；聚焦直接受改动影响的调用链，尽量在 3–6 个回合内收敛输出最终 JSON，不做无边界全仓漫游。",
+		"当前工作目录是 PR head 只读源码树；请结合下方 diff（含 [L行号]）用 read_file / grep_files 沿直接调用链核实假设（状态流、并发/原子性、权限/安全边界、错误处理、资源与数据上限）。",
+		"【效率与步数预算】"+budget+"：\n- 在同一回合内并行批量调用多个 read_file / grep_files，避免每回合只调 1 个工具串行往返。\n- pr.diff 和未修改的同一文件最多读取一次，禁止重复读同一文件。\n- 只看改动 hunk 及其直接上下游定义/调用方；不扫无关测试或全仓漫游。\n- 一旦关键调用链核实完毕，立即停止探索并输出最终 JSON。",
 		fmt.Sprintf("待审查文件（%d）：%s", len(keptFiles), strings.Join(limitList(keptFiles, 40), ", ")),
 	)
 	if len(skippedFiles) > 0 {
@@ -313,7 +335,7 @@ func runFXReview(
 		return nil, fxMeta{}, err
 	}
 
-	prompt := buildFXReviewPrompt(repo, pr, keptFiles, skippedFiles, truncated, cfg.LLMMaxDiffChars, diffFile, ann.Text, repoRules)
+	prompt := buildFXReviewPrompt(repo, pr, keptFiles, skippedFiles, truncated, cfg.LLMMaxDiffChars, cfg.FXMaxSteps, diffFile, ann.Text, repoRules)
 	fxCtx, fxCancel := context.WithTimeout(ctx, cfg.FXTimeout)
 	defer fxCancel()
 
@@ -355,7 +377,7 @@ func runFXReview(
 	}
 	findings, err := parseFindingsJSON(rawText)
 	if err != nil {
-		return nil, meta, fmt.Errorf("fx 返回结果不符合审查 JSON 格式: %w", err)
+		return nil, meta, &fxParseError{RawText: rawText, Err: err}
 	}
 	return findings, meta, nil
 }

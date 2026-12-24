@@ -104,6 +104,7 @@ type Config struct {
 	FXBinary          string
 	FXTimeout         time.Duration
 	FXMinDiffChars    int
+	FXMaxSteps        int
 	LLMAPIBase        string
 	LLMAPIKey         string
 	LLMModelFast      string
@@ -234,6 +235,7 @@ func loadConfig() (Config, error) {
 		FXBinary:         envOr("FX_BINARY", "fx"),
 		FXTimeout:        time.Duration(parseIntEnv("FX_TIMEOUT_SECONDS", 480, 60)) * time.Second,
 		FXMinDiffChars:   parseIntEnv("FX_MIN_DIFF_CHARS", 0, 0),
+		FXMaxSteps:       parseIntEnv("FX_MAX_STEPS", 0, 0),
 		LLMAPIBase:       strings.TrimRight(strings.TrimSpace(os.Getenv("REVIEW_API_BASE")), "/"),
 		LLMAPIKey:        strings.TrimSpace(os.Getenv("REVIEW_API_KEY")),
 		LLMModelFast:     envOr("REVIEW_MODEL", "gpt-4o-mini"),
@@ -1012,6 +1014,15 @@ func runPass1(ctx context.Context, cfg Config, repo string, prNumber int, model,
 	raw, err := llm(ctx, cfg, model, cfg.SystemPrompt, prompt)
 	if err == nil {
 		findings, err = parseFindingsJSON(raw)
+		if err != nil {
+			logLine("%s#%d 初审 JSON 解析失败，尝试一次 LLM 格式修复: %v", repo, prNumber, err)
+			if repaired, rErr := repairFindingsJSON(ctx, cfg, model, raw, llm); rErr == nil {
+				logLine("%s#%d 初审 JSON 格式修复成功（findings=%d）", repo, prNumber, len(repaired))
+				return model, repaired, nil
+			} else {
+				err = fmt.Errorf("%w; %v", err, rErr)
+			}
+		}
 	}
 	if err != nil {
 		if cfg.LLMModelFallback == "" || cfg.LLMModelFallback == model {
@@ -1098,7 +1109,17 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		}
 		fxFindings, meta, err := runFXReview(ctx, cfg, tok, repo, pr, model, ann, keptFiles, skippedFiles, truncated, repoRules)
 		if err != nil {
-			return "", err
+			var pe *fxParseError
+			if !errors.As(err, &pe) || llm == nil {
+				return "", err
+			}
+			logLine("%s#%d@%s fx JSON 解析失败，尝试一次 LLM 格式修复: %v", repo, pr.Number, shortSHA(pr.Head.SHA), pe.Err)
+			repaired, rErr := repairFindingsJSON(ctx, cfg, model, pe.RawText, llm)
+			if rErr != nil {
+				return "", fmt.Errorf("%w; %v", pe, rErr)
+			}
+			fxFindings = repaired
+			logLine("%s#%d@%s fx JSON 格式修复成功（findings=%d）", repo, pr.Number, shortSHA(pr.Head.SHA), len(fxFindings))
 		}
 		usedModel = model
 		findings = fxFindings

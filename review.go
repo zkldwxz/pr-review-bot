@@ -13,8 +13,14 @@ import (
 	"unicode/utf8"
 )
 
+const repairFindingsSystemPrompt = `你是一名 JSON 格式修复工具。用户会给你一段代码审查模型的原始输出（可能包含额外说明、Markdown 围栏、JS 注释、尾随逗号或未加引号的键）。
+请**严格只**把原文中已经明确指出的审查结论整理为合法 JSON，不要臆测、新增或删除问题；如果原文明确表示没有发现问题，输出 {"findings":[]}。
+只输出标准 JSON 对象，不要附加任何说明文字或 Markdown 围栏：
+{"findings":[{"severity":"bug","path":"a/b.go","start_line":10,"line":12,"title":"18字内直击问题","summary":"1-2句核心结论与影响","details":"根因分析（可空）","example":"具体触发场景（可空）","fix":"修复建议（可空）","rule_quote":"命中规则原文（可空）","suggestion":""}]}`
+
 var (
 	hunkHeaderRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+	fencedCodeRe = regexp.MustCompile("(?s)```([a-zA-Z0-9_-]*)\\s*\\n(.*?)```")
 	repoRuleFile = []string{"REVIEW.md", ".github/REVIEW.md", "AGENTS.md", "CLAUDE.md"}
 )
 
@@ -122,36 +128,240 @@ func normalizeFindingPath(p string) string {
 	return strings.TrimPrefix(strings.TrimSpace(p), "./")
 }
 
-// extractJSONObject 从模型输出中提取最外层 JSON 对象，兼容可选的 Markdown 代码围栏。
+// extractBalancedJSONObjects 扫描文本中的顶层平衡 {...} 对象（跳过字符串字面量及其转义）。
+func extractBalancedJSONObjects(s string) []string {
+	var objs []string
+	depth := 0
+	start := -1
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if depth > 0 {
+				inStr = true
+			}
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					objs = append(objs, s[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return objs
+}
+
+// stripJSONCommentsAndTrailingCommas 仅在字符串外剔除 JS //、/* */ 注释及 } / ] 前的尾随逗号。
+func stripJSONCommentsAndTrailingCommas(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			b.WriteByte(c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				if i < len(s) {
+					b.WriteByte('\n')
+				}
+				continue
+			}
+			if s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					i++
+				}
+				i++
+				continue
+			}
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+				j++
+			}
+			if j < len(s) && (s[j] == '}' || s[j] == ']') {
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// extractJSONCandidates 按优先级（json 代码围栏 -> 其它代码围栏 -> 全文顶层对象，均倒序优先）收集候选 JSON 对象。
+func extractJSONCandidates(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || seen[cand] {
+			return
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+	matches := fencedCodeRe.FindAllStringSubmatch(s, -1)
+	for _, wantJSON := range []bool{true, false} {
+		for i := len(matches) - 1; i >= 0; i-- {
+			lang := strings.ToLower(strings.TrimSpace(matches[i][1]))
+			isJSON := lang == "json" || lang == "jsonc"
+			if isJSON != wantJSON {
+				continue
+			}
+			objs := extractBalancedJSONObjects(matches[i][2])
+			for j := len(objs) - 1; j >= 0; j-- {
+				add(objs[j])
+			}
+		}
+	}
+	objs := extractBalancedJSONObjects(s)
+	for j := len(objs) - 1; j >= 0; j-- {
+		add(objs[j])
+	}
+	return out
+}
+
+// extractJSONObject 从模型或 fx 输出中提取最可靠的 JSON 对象（优先完整合法对象，兼容正文包裹的 Markdown 围栏）。
 func extractJSONObject(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "```") {
-		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-			s = s[idx+1:]
-		}
-		if end := strings.LastIndex(s, "```"); end >= 0 {
-			s = s[:end]
-		}
-		s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") && json.Valid([]byte(s)) {
+		return s, nil
 	}
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
+	cands := extractJSONCandidates(s)
+	if len(cands) == 0 {
 		return "", errors.New("模型输出中未找到 JSON 对象")
 	}
-	return s[start : end+1], nil
+	for _, c := range cands {
+		if json.Valid([]byte(c)) {
+			return c, nil
+		}
+	}
+	return cands[0], nil
+}
+
+// decodeReviewPayload 在候选 JSON 对象中查找包含 requiredKey 的对象并解码，先严格解析，失败时仅做注释与尾随逗号清洗。
+func decodeReviewPayload(raw, requiredKey string, dst any) error {
+	cands := extractJSONCandidates(raw)
+	if len(cands) == 0 {
+		return errors.New("模型输出中未找到 JSON 对象")
+	}
+	var lastErr error
+	foundObjectWithoutKey := false
+	for _, sanitize := range []bool{false, true} {
+		for _, c := range cands {
+			attempt := c
+			if sanitize {
+				cleaned := stripJSONCommentsAndTrailingCommas(c)
+				if cleaned == c {
+					continue
+				}
+				attempt = cleaned
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(attempt), &fields); err != nil {
+				if lastErr == nil {
+					lastErr = err
+				}
+				continue
+			}
+			if _, ok := fields[requiredKey]; !ok {
+				foundObjectWithoutKey = true
+				continue
+			}
+			if err := json.Unmarshal([]byte(attempt), dst); err != nil {
+				lastErr = err
+				continue
+			}
+			return nil
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	if foundObjectWithoutKey {
+		return fmt.Errorf("JSON 对象缺少必需字段 %q", requiredKey)
+	}
+	return errors.New("模型输出中未找到 JSON 对象")
+}
+
+// repairFindingsJSON 调用一次无工具 LLM 将格式损坏的审查文本整理为标准 findings JSON（严禁静默吞错）。
+func repairFindingsJSON(ctx context.Context, cfg Config, model, rawText string, llm llmFunc) ([]reviewFinding, error) {
+	if llm == nil {
+		return nil, errors.New("未配置 JSON 修复 LLM 客户端")
+	}
+	snippet := strings.TrimSpace(truncateUTF8(rawText, 24000))
+	if snippet == "" {
+		return nil, errors.New("待修复审查文本为空")
+	}
+	userPrompt := "请将以下审查模型原始输出整理为合法 JSON：\n\n" + snippet
+	repaired, err := llm(ctx, cfg, model, repairFindingsSystemPrompt, userPrompt)
+	if err != nil {
+		return nil, fmt.Errorf("JSON 修复调用失败: %w", err)
+	}
+	findings, err := parseFindingsJSON(repaired)
+	if err != nil {
+		return nil, fmt.Errorf("JSON 修复结果仍无效: %w", err)
+	}
+	return findings, nil
 }
 
 // parseFindingsJSON 解析初审模型输出的结构化问题清单。
 func parseFindingsJSON(raw string) ([]reviewFinding, error) {
-	jsonStr, err := extractJSONObject(raw)
-	if err != nil {
-		return nil, err
-	}
 	var parsed struct {
 		Findings []reviewFinding `json:"findings"`
 	}
-	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+	if err := decodeReviewPayload(raw, "findings", &parsed); err != nil {
+		if err.Error() == "模型输出中未找到 JSON 对象" {
+			return nil, err
+		}
 		return nil, fmt.Errorf("解析审查 JSON 失败: %w", err)
 	}
 	out := make([]reviewFinding, 0, len(parsed.Findings))
@@ -180,10 +390,6 @@ func parseFindingsJSON(raw string) ([]reviewFinding, error) {
 
 // parseVerifyJSON 解析二次复核结果，返回保留的候选问题。
 func parseVerifyJSON(raw string, candidates []reviewFinding) ([]reviewFinding, error) {
-	jsonStr, err := extractJSONObject(raw)
-	if err != nil {
-		return nil, err
-	}
 	var parsed struct {
 		Results []struct {
 			Index  int    `json:"index"`
@@ -191,7 +397,10 @@ func parseVerifyJSON(raw string, candidates []reviewFinding) ([]reviewFinding, e
 			Reason string `json:"reason"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+	if err := decodeReviewPayload(raw, "results", &parsed); err != nil {
+		if err.Error() == "模型输出中未找到 JSON 对象" {
+			return nil, err
+		}
 		return nil, fmt.Errorf("解析复核 JSON 失败: %w", err)
 	}
 	keepMap := make(map[int]bool, len(parsed.Results))
