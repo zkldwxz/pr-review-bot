@@ -51,7 +51,7 @@ GITHUB_OWNER=your-github-username
 
 默认 `REVIEW_ENGINE=llm` 使用零依赖 `FROM scratch` 两步流水线（内存 ~7MB、无需 clone 源码）。如需对跨文件调用链做深度验证，可切换为 `REVIEW_ENGINE=fx`（使用 [vercel-labs/fx](https://github.com/vercel-labs/fx) 只读浅克隆审查，仍由 Go 外壳负责 GitHub App 鉴权、轮询去重与 Devin 风行内评论）：
 
-1. 下载静态版 `fx` 到仓库根目录（与 `Dockerfile.fx` 同级）。
+1. 下载静态版 `fx` 到仓库根目录（与 `Dockerfile.fx` 同级）；若启用修复提交自动审批（`REVIEW_AUTO_APPROVE_FIX=true`），再将 Open Code Review 原生静态二进制（`@alibaba-group/ocr-linux-x64` 的 `bin/opencodereview`）复制为仓库根目录下的 `ocr`。
 2. 构建镜像：`docker build -f Dockerfile.fx -t pr-review-bot:fx .`
 3. 在 `.env` 设置 `REVIEW_ENGINE=fx`（可选 `FX_TIMEOUT_SECONDS=480`、`FX_MIN_DIFF_CHARS=0`），并将容器 `mem_limit` 调至 `512m`、`tmpfs` 调至 `/tmp:size=512m,nosuid`（不要加 `noexec`）。
 
@@ -75,6 +75,14 @@ GITHUB_OWNER=your-github-username
 | `FX_MIN_DIFF_CHARS` | `0` | `fx` 模式下低于该字符数的小 PR 走快通道 `llm`（0 = 全走 `fx`） |
 | `FX_MAX_STEPS` | `12` | `fx` 模式最大 LLM 回合数上限（0 = 不限制；单回合可并行调用多个工具） |
 | `REVIEW_INCREMENTAL` | `true` | 同一 PR 追加提交时优先只审增量 diff（自动识别变基/合并提交并回退全量） |
+| `REVIEW_AUTO_APPROVE_FIX` | `false` | 修复提交自动审批：上次审查有遗留问题时，用 Open Code Review (`ocr`) 复审 `prevSHA..headSHA`，仅当 OCR 完整审完且零评论时自动提交 GitHub `APPROVE` 审查，否则回退常规 `fx` 审查 |
+| `OCR_BINARY` | `ocr` | Open Code Review 可执行文件路径（`Dockerfile.fx` 默认 `/usr/local/bin/ocr`） |
+| `OCR_TIMEOUT_SECONDS` | `600` | 单次 OCR fix 复审超时（秒，最小 60） |
+| `OCR_EFFORT` | 空 | OCR 评审投入档位：`low` / `medium` / `high`（空 = OCR 默认 `medium`） |
+| `OCR_API_BASE` | 同 `REVIEW_API_BASE` | OCR 使用的 OpenAI 兼容网关基地址（可选独立配置） |
+| `OCR_API_KEY` | 同 `REVIEW_API_KEY` | OCR 使用的网关 API Key |
+| `OCR_MODEL` | 同 `REVIEW_MODEL` | OCR 使用的模型名 |
+| `OCR_HOME` | 空 | 可选：OCR 会话持久化目录（如 `/data/ocr`，便于 `ocr viewer` 查看历史会话） |
 | `GITHUB_CLONE_BASE` | `https://github.com` | 浅克隆仓库基地址 |
 | `GITHUB_APP_ID` | 空 | GitHub App ID（与私钥同时配置时启用 App 模式） |
 | `GITHUB_APP_INSTALLATION_ID` | 空 | 可选：安装 ID；留空时按 `GITHUB_OWNER` 自动匹配 |

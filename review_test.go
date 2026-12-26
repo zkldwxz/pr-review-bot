@@ -218,6 +218,7 @@ func TestCompareCommitsAndLastBotReviewSummary(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/demo/app/compare/sha1111...sha2222":
 			_, _ = w.Write([]byte(`{
 				"status": "ahead",
+				"ahead_by": 1,
 				"behind_by": 0,
 				"commits": [{"parents": [{"sha": "sha1111"}]}],
 				"files": [{"filename": "a.go", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+new"}]
@@ -250,7 +251,7 @@ func TestCompareCommitsAndLastBotReviewSummary(t *testing.T) {
 	gh := newGitHubClient(cfg)
 
 	cmp, err := gh.compareCommits(t.Context(), "demo/app", "sha1111", "sha2222")
-	if err != nil || cmp.Status != "ahead" || cmp.HasMerge || cmp.TotalFiles != 1 || !strings.Contains(cmp.Diff, "+new") {
+	if err != nil || cmp.Status != "ahead" || cmp.AheadBy != 1 || cmp.HasMerge || cmp.TotalFiles != 1 || !strings.Contains(cmp.Diff, "+new") {
 		t.Fatalf("unexpected ahead compare: %+v err=%v", cmp, err)
 	}
 	cmpMerge, err := gh.compareCommits(t.Context(), "demo/app", "sha1111", "sha_merge")

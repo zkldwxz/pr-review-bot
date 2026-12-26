@@ -117,6 +117,14 @@ type Config struct {
 	LLMTimeout        time.Duration
 	ReviewVerifyPass  bool
 	IncrementalReview bool
+	AutoApproveFix    bool
+	OCRBinary         string
+	OCRTimeout        time.Duration
+	OCREffort         string
+	OCRAPIBase        string
+	OCRAPIKey         string
+	OCRModel          string
+	OCRHome           string
 	LoadRepoRules     bool
 	ReviewMaxFindings int
 	UserAgent         string
@@ -250,6 +258,14 @@ func loadConfig() (Config, error) {
 		LLMTimeout:        time.Duration(parseIntEnv("REVIEW_TIMEOUT_SECONDS", 120, 15)) * time.Second,
 		ReviewVerifyPass:  parseBool(os.Getenv("REVIEW_VERIFY_PASS"), true),
 		IncrementalReview: parseBool(os.Getenv("REVIEW_INCREMENTAL"), true),
+		AutoApproveFix:    parseBool(os.Getenv("REVIEW_AUTO_APPROVE_FIX"), false),
+		OCRBinary:         envOr("OCR_BINARY", "ocr"),
+		OCRTimeout:        time.Duration(parseIntEnv("OCR_TIMEOUT_SECONDS", 600, 60)) * time.Second,
+		OCREffort:         strings.TrimSpace(os.Getenv("OCR_EFFORT")),
+		OCRAPIBase:        strings.TrimRight(strings.TrimSpace(os.Getenv("OCR_API_BASE")), "/"),
+		OCRAPIKey:         strings.TrimSpace(os.Getenv("OCR_API_KEY")),
+		OCRModel:          strings.TrimSpace(os.Getenv("OCR_MODEL")),
+		OCRHome:           strings.TrimSpace(os.Getenv("OCR_HOME")),
 		LoadRepoRules:     parseBool(os.Getenv("REVIEW_LOAD_REPO_RULES"), true),
 		ReviewMaxFindings: parseIntEnv("REVIEW_MAX_FINDINGS", 6, 1),
 		UserAgent:         envOr("USER_AGENT", "pr-review-bot/1.0"),
@@ -260,6 +276,15 @@ func loadConfig() (Config, error) {
 	}
 	if cfg.LLMModelVerify == "" {
 		cfg.LLMModelVerify = cfg.LLMModelDeep
+	}
+	if cfg.OCRAPIBase == "" {
+		cfg.OCRAPIBase = cfg.LLMAPIBase
+	}
+	if cfg.OCRAPIKey == "" {
+		cfg.OCRAPIKey = cfg.LLMAPIKey
+	}
+	if cfg.OCRModel == "" {
+		cfg.OCRModel = cfg.LLMModelFast
 	}
 	if p := strings.TrimSpace(os.Getenv("REVIEW_SYSTEM_PROMPT_FILE")); p != "" {
 		b, err := os.ReadFile(p)
@@ -1050,6 +1075,42 @@ func buildVerifyPrompt(basePrompt string, candidates []reviewFinding) (string, e
 	return basePrompt + "\n\n【待复核的初审候选问题（请逐条核查是否为误报）】\n```json\n" + string(b) + "\n```", nil
 }
 
+// tryAutoApproveFixCommit 用 Open Code Review 复审上一次审查有遗留问题后的修复提交（prevSHA..headSHA）。
+// 仅当 OCR 完整审完且零评论时自动提交 GitHub APPROVE 审查；否则返回 false 由常规 fx 流程继续审查。
+func tryAutoApproveFixCommit(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, prevSHA string, aheadBy int, priorFindings string, dryRun bool) (bool, error) {
+	tok, err := gh.authToken(ctx, repo)
+	if err != nil {
+		return false, err
+	}
+	res, meta, err := runOCRFixReview(ctx, cfg, tok, repo, pr, prevSHA, aheadBy, priorFindings)
+	if err != nil {
+		return false, err
+	}
+	commentCount := len(res.Comments)
+	logLine("%s#%d@%s ocr fix 复审统计：provider=%s model=%s status=%s files=%d comments=%d tokens=%d wall=%ds",
+		repo, pr.Number, shortSHA(pr.Head.SHA), meta.Provider, meta.Model, res.Status, meta.Files, commentCount, meta.Tokens, meta.WallSeconds)
+	if res.Status != "complete" || commentCount > 0 {
+		logLine("%s#%d@%s ocr fix 复审未通过（status=%s, comments=%d），交由常规审查处理", repo, pr.Number, shortSHA(pr.Head.SHA), res.Status, commentCount)
+		return false, nil
+	}
+	body := fmt.Sprintf("%s\n**PR-Review-Bot** 已复审 fix 提交（增量 `%s..%s`）未发现问题，自动批准。\n\n<sub>commit `%s`（增量 `%s..%s`） · OCR `%s` · 自动批准</sub>",
+		commentMarker, shortSHA(prevSHA), shortSHA(pr.Head.SHA), shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA), meta.Model)
+	if dryRun {
+		fmt.Println(body)
+		return true, nil
+	}
+	action, err := gh.createPRReview(ctx, repo, pr.Number, pullReviewRequest{
+		CommitID: pr.Head.SHA,
+		Event:    "APPROVE",
+		Body:     body,
+	})
+	if err != nil {
+		return false, err
+	}
+	logLine("%s#%d@%s ocr 自动审批 fix 提交完成（%s, %s）", repo, pr.Number, shortSHA(pr.Head.SHA), meta.Model, action)
+	return true, nil
+}
+
 func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR, prevSHA, modelOverride string, dryRun bool, llm llmFunc) (string, error) {
 	rawDiff, err := gh.getPRDiff(ctx, repo, pr.Number)
 	if err != nil {
@@ -1071,7 +1132,7 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 
 	filtered, keptFiles, skippedFiles := fullFiltered, fullKeptFiles, fullSkippedFiles
 	var scope reviewScope
-	if cfg.IncrementalReview && prevSHA != "" && prevSHA != pr.Head.SHA {
+	if (cfg.IncrementalReview || cfg.AutoApproveFix) && prevSHA != "" && prevSHA != pr.Head.SHA {
 		cmp, cmpErr := gh.compareCommits(ctx, repo, prevSHA, pr.Head.SHA)
 		switch {
 		case cmpErr != nil:
@@ -1093,32 +1154,43 @@ func reviewPR(ctx context.Context, cfg Config, gh ghBackend, repo string, pr PR,
 		case cmp.TotalFiles >= 300:
 			logLine("%s#%d@%s 增量文件数达到 Compare API 上限（%d），回退全量审查", repo, pr.Number, shortSHA(pr.Head.SHA), cmp.TotalFiles)
 		default:
-			incFiltered, incKept, incSkipped := filterDiff(cmp.Diff)
-			if strings.TrimSpace(incFiltered) == "" {
-				note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次增量提交仅包含锁文件/生成物或无代码变更（忽略 %d 个文件），跳过重复审查。\n\n<sub>commit `%s`（增量 `%s..%s`）</sub>",
-					commentMarker, len(incSkipped), shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA))
-				if dryRun {
-					fmt.Println(note)
-				} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
-					return "", err
+			priorFindings := gh.getLastBotReviewSummary(ctx, repo, pr.Number, prevSHA)
+			if cfg.AutoApproveFix && strings.TrimSpace(priorFindings) != "" {
+				approved, aErr := tryAutoApproveFixCommit(ctx, cfg, gh, repo, pr, prevSHA, cmp.AheadBy, priorFindings, dryRun)
+				if aErr != nil {
+					logLine("%s#%d@%s ocr fix 复审失败，回退常规审查: %v", repo, pr.Number, shortSHA(pr.Head.SHA), aErr)
+				} else if approved {
+					return "ocr-auto-approve", nil
 				}
-				logLine("%s#%d@%s 增量提交（%s..%s）无待审代码文件（忽略 %d 个），跳过重复审查", repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA), len(incSkipped))
-				return "skipped", nil
 			}
-			if len(incFiltered) < len(fullFiltered) {
-				filtered, keptFiles, skippedFiles = incFiltered, incKept, incSkipped
-				scope = reviewScope{
-					Incremental:   true,
-					PrevSHA:       prevSHA,
-					PriorFindings: gh.getLastBotReviewSummary(ctx, repo, pr.Number, prevSHA),
-					FullFileCount: len(fullKeptFiles),
+			if cfg.IncrementalReview {
+				incFiltered, incKept, incSkipped := filterDiff(cmp.Diff)
+				if strings.TrimSpace(incFiltered) == "" {
+					note := fmt.Sprintf("%s\n**PR-Review-Bot** 本次增量提交仅包含锁文件/生成物或无代码变更（忽略 %d 个文件），跳过重复审查。\n\n<sub>commit `%s`（增量 `%s..%s`）</sub>",
+						commentMarker, len(incSkipped), shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA))
+					if dryRun {
+						fmt.Println(note)
+					} else if _, err := gh.upsertPRComment(ctx, repo, pr.Number, note); err != nil {
+						return "", err
+					}
+					logLine("%s#%d@%s 增量提交（%s..%s）无待审代码文件（忽略 %d 个），跳过重复审查", repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA), len(incSkipped))
+					return "skipped", nil
 				}
-				logLine("%s#%d@%s 启用增量复审（%s..%s，%d/%d 文件，diff %d/%d 字节，上轮问题 %d 字节）",
-					repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA),
-					len(keptFiles), len(fullKeptFiles), len(filtered), len(fullFiltered), len(scope.PriorFindings))
-			} else {
-				logLine("%s#%d@%s 增量 diff（%d 字节）未小于全量（%d 字节），回退全量审查",
-					repo, pr.Number, shortSHA(pr.Head.SHA), len(incFiltered), len(fullFiltered))
+				if len(incFiltered) < len(fullFiltered) {
+					filtered, keptFiles, skippedFiles = incFiltered, incKept, incSkipped
+					scope = reviewScope{
+						Incremental:   true,
+						PrevSHA:       prevSHA,
+						PriorFindings: priorFindings,
+						FullFileCount: len(fullKeptFiles),
+					}
+					logLine("%s#%d@%s 启用增量复审（%s..%s，%d/%d 文件，diff %d/%d 字节，上轮问题 %d 字节）",
+						repo, pr.Number, shortSHA(pr.Head.SHA), shortSHA(prevSHA), shortSHA(pr.Head.SHA),
+						len(keptFiles), len(fullKeptFiles), len(filtered), len(fullFiltered), len(scope.PriorFindings))
+				} else {
+					logLine("%s#%d@%s 增量 diff（%d 字节）未小于全量（%d 字节），回退全量审查",
+						repo, pr.Number, shortSHA(pr.Head.SHA), len(incFiltered), len(fullFiltered))
+				}
 			}
 		}
 	}

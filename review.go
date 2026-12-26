@@ -80,6 +80,7 @@ type reviewScope struct {
 // commitCompare 表示 GitHub Compare API（prevSHA...headSHA）的精简比对结果。
 type commitCompare struct {
 	Status     string
+	AheadBy    int
 	BehindBy   int
 	TotalFiles int
 	HasMerge   bool
@@ -711,6 +712,7 @@ func (g *githubClient) compareCommits(ctx context.Context, repo, baseSHA, headSH
 	}
 	var resp struct {
 		Status   string `json:"status"`
+		AheadBy  int    `json:"ahead_by"`
 		BehindBy int    `json:"behind_by"`
 		Commits  []struct {
 			Parents []struct {
@@ -731,6 +733,7 @@ func (g *githubClient) compareCommits(ctx context.Context, repo, baseSHA, headSH
 	}
 	return commitCompare{
 		Status:     resp.Status,
+		AheadBy:    resp.AheadBy,
 		BehindBy:   resp.BehindBy,
 		TotalFiles: len(resp.Files),
 		HasMerge:   hasMerge,
